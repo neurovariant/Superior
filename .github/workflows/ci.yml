@@ -1,0 +1,59 @@
+name: Superior CI
+on: [push, pull_request]
+permissions:
+  contents: read
+
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++ cmake pkg-config libgit2-dev libzstd-dev libre2-dev nlohmann-json3-dev doctest-dev
+          sudo curl -fsSL https://raw.githubusercontent.com/yhirose/cpp-httplib/v0.70.0/httplib.h -o /usr/local/include/httplib.h
+      - name: macOS dependencies
+        if: runner.os == 'macOS'
+        run: brew install pkg-config libgit2 zstd re2 cpp-httplib nlohmann-json doctest
+      - name: Fetch Redis fixtures once
+        run: |
+          echo "SPLM_TEST_REDIS_BARE=$RUNNER_TEMP/redis.git" >> "$GITHUB_ENV"
+          git init --bare "$RUNNER_TEMP/redis.git"
+          git -C "$RUNNER_TEMP/redis.git" fetch --depth=1 https://github.com/redis/redis.git refs/tags/7.2.5:refs/tags/7.2.5 refs/tags/7.2.6:refs/tags/7.2.6
+      - name: Native Release build and CTest
+        run: |
+          uname -m
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          if [ "$(uname -s)" = "Darwin" ]; then
+            cmake --build build --target sup sup-aot sup-metal supd sup_server_tests -j2
+          else
+            cmake --build build --target sup sup-aot supd sup_server_tests -j2
+          fi
+          ./build/sup --help
+          ctest --test-dir build -R '^sup_server_tests$' --output-on-failure
+      - name: GCC ASan and UBSan
+        if: matrix.os == 'ubuntu-latest'
+        env:
+          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
+          UBSAN_OPTIONS: halt_on_error=1
+        run: |
+          cmake -S . -B san -DCMAKE_CXX_COMPILER=g++ \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"
+          cmake --build san --target sup_server_tests -j2
+          san/sup_server_tests --test-case-exclude="*Scale 50k*"
+      - name: Docker health and shutdown
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          docker build -t superior-supd:ci .
+          docker run -d --name smoke --cpus 1 --memory 2g -p 127.0.0.1:6070:6070 superior-supd:ci
+          trap 'docker rm -f smoke' EXIT
+          curl --retry 15 --retry-all-errors --retry-delay 1 -fsS http://127.0.0.1:6070/healthz | grep ready
+          docker stop smoke
+          docker logs smoke 2>&1 | grep 'WARNING: unauthenticated'
+          test "$(docker inspect --format '{{.State.ExitCode}}' smoke)" = 0

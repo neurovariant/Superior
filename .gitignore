@@ -1,0 +1,10 @@
+build/
+cmake-build-*/
+.DS_Store
+__pycache__/
+*.pyc
+*.o
+*.a
+*.dSYM/
+*.idx
+*.splm_idx

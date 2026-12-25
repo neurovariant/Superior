@@ -1,0 +1,100 @@
+replicaCount: 1
+
+image:
+  repository: ghcr.io/splm/splm-grepd
+  pullPolicy: IfNotPresent
+  # Defaults to Chart appVersion when empty.
+  tag: ""
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+server:
+  listen: "0.0.0.0:6070"
+  dataDir: "/data"
+  maxRssMb: 1600
+  threads: 1
+  maxConcurrentQueries: 4
+  queryTimeoutMs: 10000
+  extraArgs: []
+
+# Existing PVC containing bare repositories, e.g. /repos/project.git.
+# Mount this separately from the writable index volume.
+repositories:
+  existingClaim: ""
+  mountPath: "/repos"
+
+auth:
+  # Set existingSecret to a Secret such as splm-auth before exposing the API.
+  # Optional Kubernetes Secret containing the bearer token for /api/* routes.
+  # When set, mounted read-only and passed via --auth-token-file.
+  existingSecret: ""
+  secretKey: "token"
+  mountPath: "/run/secrets/splm-grep"
+
+service:
+  type: ClusterIP
+  port: 6070
+  annotations: {}
+
+metrics:
+  enabled: true
+  path: "/metrics"
+
+resources:
+  limits:
+    cpu: "1"
+    memory: "2Gi"
+  requests:
+    cpu: "500m"
+    memory: "512Mi"
+
+persistence:
+  enabled: true
+  existingClaim: ""
+  storageClassName: ""
+  accessModes:
+    - ReadWriteOnce
+  size: 10Gi
+  annotations: {}
+
+probes:
+  startup:
+    enabled: true
+    initialDelaySeconds: 1
+    periodSeconds: 2
+    timeoutSeconds: 2
+    failureThreshold: 60
+  readiness:
+    initialDelaySeconds: 2
+    periodSeconds: 5
+    timeoutSeconds: 2
+    failureThreshold: 6
+  liveness:
+    initialDelaySeconds: 10
+    periodSeconds: 15
+    timeoutSeconds: 3
+    failureThreshold: 3
+
+podAnnotations: {}
+podLabels: {}
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop:
+      - ALL
+
+terminationGracePeriodSeconds: 30
+
+nodeSelector: {}
+tolerations: []
+affinity: {}

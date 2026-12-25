@@ -1,0 +1,152 @@
+cmake_minimum_required(VERSION 3.22)
+project(Superior VERSION 0.1.0 LANGUAGES C CXX)
+
+if(APPLE)
+  enable_language(OBJCXX)
+  set(CMAKE_OBJCXX_STANDARD 23)
+  set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
+endif()
+
+set(CMAKE_CXX_STANDARD 23)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
+
+find_package(Threads REQUIRED)
+
+set(SUP_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/packages/sup")
+
+# ------------------------------------------------------------------------------
+# 1. sup: Ultra-fast NEON/AVX2 + SPLMIDX2 Adaptive Code Search CLI (Unified Entry)
+# ------------------------------------------------------------------------------
+add_executable(sup
+  "${SUP_ROOT}/src/cli/sup.cpp"
+  "${SUP_ROOT}/src/fast/fast_grep.cpp"
+  "${SUP_ROOT}/src/fast/fast_regex.cpp"
+  "${SUP_ROOT}/src/fast/grep_index.cpp"
+)
+target_include_directories(sup PRIVATE "${SUP_ROOT}/include")
+target_compile_options(sup PRIVATE -O3 -Wall -Wextra -Wno-unused-parameter)
+target_link_libraries(sup PRIVATE Threads::Threads)
+
+# ------------------------------------------------------------------------------
+# 2. sup-aot: Zero-Dependency AOT Neural-Planned Snapshot Search Engine
+# ------------------------------------------------------------------------------
+add_executable(sup-aot
+  "${SUP_ROOT}/src/cli/sup_aot.cpp"
+  "${SUP_ROOT}/src/grep_v2/scan_schedules.cpp"
+  "${SUP_ROOT}/src/grep_v2/index_v2.cpp"
+  "${SUP_ROOT}/src/grep_v2/aot_policy.cpp"
+  "${SUP_ROOT}/src/grep_v2/grep_v2_engine.cpp"
+  "${SUP_ROOT}/src/fast/fast_regex.cpp"
+  "${SUP_ROOT}/src/fast/fast_kernels.cpp"
+  "${SUP_ROOT}/src/fast/grep_index.cpp"
+)
+target_include_directories(sup-aot PRIVATE "${SUP_ROOT}/include")
+target_compile_definitions(sup-aot PRIVATE SPLM_GREP_V2_AOT_ONLY=1)
+target_compile_options(sup-aot PRIVATE -O3 -Wall -Wextra -Wno-unused-parameter)
+target_link_libraries(sup-aot PRIVATE Threads::Threads)
+
+# ------------------------------------------------------------------------------
+# 3. sup-metal: Apple Silicon Metal GPU Coalesced SWAR Scanner (macOS only)
+# ------------------------------------------------------------------------------
+if(APPLE)
+  add_executable(sup-metal
+    "${SUP_ROOT}/src/cli/sup_metal.mm"
+  )
+  target_compile_options(sup-metal PRIVATE -O3 -fobjc-arc -Wall -Wextra -Werror)
+  target_link_libraries(sup-metal PRIVATE "-framework Metal" "-framework Foundation")
+endif()
+
+# ------------------------------------------------------------------------------
+# 4. supd: Multi-Version Layered Git HTTP Search Daemon + Verification Suite
+# ------------------------------------------------------------------------------
+option(SUP_BUILD_DAEMON "Build supd multi-version layered HTTP daemon and tests" ON)
+if(SUP_BUILD_DAEMON)
+  find_package(PkgConfig REQUIRED)
+  pkg_check_modules(LIBGIT2 REQUIRED IMPORTED_TARGET libgit2)
+  pkg_check_modules(LIBZSTD REQUIRED IMPORTED_TARGET libzstd)
+  pkg_check_modules(RE2 REQUIRED IMPORTED_TARGET re2)
+  pkg_check_modules(CPP_HTTPLIB QUIET IMPORTED_TARGET cpp-httplib)
+  if(NOT CPP_HTTPLIB_FOUND)
+    find_library(SUP_HTTPLIB_LIB NAMES cpp-httplib)
+  endif()
+
+  find_path(SUP_HTTPLIB_INCLUDE_DIR
+    NAMES httplib.h
+    PATHS /opt/homebrew/include /usr/local/include /usr/include
+  )
+  find_path(SUP_JSON_INCLUDE_DIR
+    NAMES nlohmann/json.hpp
+    PATHS /opt/homebrew/include /usr/local/include /usr/include
+  )
+  find_path(SUP_DOCTEST_INCLUDE_DIR
+    NAMES doctest/doctest.h
+    PATHS /opt/homebrew/include /usr/local/include /usr/include
+  )
+
+  if(NOT SUP_HTTPLIB_INCLUDE_DIR)
+    message(FATAL_ERROR "httplib.h not found (checked /opt/homebrew/include, /usr/local/include, /usr/include)")
+  endif()
+  if(NOT SUP_JSON_INCLUDE_DIR)
+    message(FATAL_ERROR "nlohmann/json.hpp not found (checked /opt/homebrew/include, /usr/local/include, /usr/include)")
+  endif()
+  if(NOT SUP_DOCTEST_INCLUDE_DIR)
+    message(FATAL_ERROR "doctest/doctest.h not found (checked /opt/homebrew/include, /usr/local/include, /usr/include)")
+  endif()
+
+  add_library(sup_server STATIC
+    "${SUP_ROOT}/src/server/blob_store.cpp"
+    "${SUP_ROOT}/src/server/git_indexer.cpp"
+    "${SUP_ROOT}/src/server/layer_store.cpp"
+    "${SUP_ROOT}/src/server/query_engine.cpp"
+    "${SUP_ROOT}/src/server/search_json.cpp"
+    "${SUP_ROOT}/src/server/http_server.cpp"
+  )
+  target_include_directories(sup_server PUBLIC "${SUP_ROOT}/include")
+  target_include_directories(sup_server SYSTEM PUBLIC
+    "${SUP_HTTPLIB_INCLUDE_DIR}"
+    "${SUP_JSON_INCLUDE_DIR}"
+  )
+  target_compile_definitions(sup_server PUBLIC CPPHTTPLIB_LISTEN_BACKLOG=512)
+  target_compile_options(sup_server PRIVATE -Wall -Wextra -Werror)
+  target_link_libraries(sup_server PUBLIC
+    Threads::Threads
+    PkgConfig::LIBGIT2
+    PkgConfig::LIBZSTD
+    PkgConfig::RE2
+  )
+  if(CPP_HTTPLIB_FOUND)
+    target_link_libraries(sup_server PUBLIC PkgConfig::CPP_HTTPLIB)
+  elseif(SUP_HTTPLIB_LIB)
+    target_link_libraries(sup_server PUBLIC "${SUP_HTTPLIB_LIB}")
+  endif()
+
+  add_executable(supd "${SUP_ROOT}/src/cli/supd.cpp")
+  target_compile_options(supd PRIVATE -Wall -Wextra -Werror)
+  target_link_libraries(supd PRIVATE sup_server)
+
+  enable_testing()
+  add_executable(sup_server_tests
+    "${SUP_ROOT}/tests/test_main.cpp"
+    "${SUP_ROOT}/tests/test_server_p1.cpp"
+    "${SUP_ROOT}/tests/test_server_p2.cpp"
+    "${SUP_ROOT}/tests/test_server_p3_p4.cpp"
+    "${SUP_ROOT}/tests/test_server_p5.cpp"
+    "${SUP_ROOT}/tests/test_server_p7_parity.cpp"
+  )
+  target_include_directories(sup_server_tests SYSTEM PRIVATE "${SUP_DOCTEST_INCLUDE_DIR}")
+  target_compile_options(sup_server_tests PRIVATE -Wall -Wextra -Werror)
+  target_link_libraries(sup_server_tests PRIVATE
+    sup_server
+    Threads::Threads
+    PkgConfig::LIBGIT2
+    PkgConfig::LIBZSTD
+    PkgConfig::RE2
+  )
+  add_test(NAME sup_server_tests COMMAND sup_server_tests)
+endif()

@@ -1,0 +1,9 @@
+{
+  "corpus": "linux-v5.4",
+  "status": "stopped",
+  "stage": "shallow bare clone",
+  "timeout_seconds": 300,
+  "date_utc": "2026-12-20",
+  "reason": "The clone timed out before the Git pack completed. Neither engine was indexed or queried.",
+  "measurements": null
+}

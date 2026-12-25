@@ -1,0 +1,13 @@
+apiVersion: v2
+name: sup
+description: Multi-version layered code search HTTP daemon (Superior / supd)
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+keywords:
+  - code-search
+  - grep
+  - git
+  - trigram
+maintainers:
+  - name: neurovariant
