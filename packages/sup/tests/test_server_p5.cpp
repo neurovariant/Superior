@@ -849,6 +849,9 @@ TEST_CASE("P5: 50-concurrent-client stress test + slow-reading TCP client on red
   cfg.listen_port = 0;
   cfg.data_dir = data_dir;
   cfg.query_timeout_ms = 10000;
+  if constexpr (kUnderSanitizer) {
+    cfg.queue_wait_ms = 2000;
+  }
 
   HttpServer server(cfg);
   server.start();
