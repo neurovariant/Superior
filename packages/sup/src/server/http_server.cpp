@@ -386,7 +386,7 @@ struct HttpServer::Impl {
                          : std::max<uint32_t>(2u, 2u * query_threads);
     max_queued = (config.max_queued_queries >= 0)
                      ? static_cast<uint32_t>(config.max_queued_queries)
-                     : max_concurrent * 4u;
+                     : std::max<uint32_t>(64u, max_concurrent * 4u);
     layer_build_threads = std::max<uint32_t>(1u, query_threads / 2u);
     if (config.threads == 1u) {
       layer_build_threads = 1u;
