@@ -1,6 +1,12 @@
-# Superior
+<p align="center">
+  <img src="assets/superior_brain_icon_512.png" width="140" alt="Superior" />
+</p>
 
-High-performance systems engines in C++23, SIMD (ARM64 NEON / x86-64 SSE2), and Apple Silicon Metal GPU.
+<h1 align="center">Superior</h1>
+
+<p align="center">
+  High-performance systems engines in C++23, SIMD (ARM64 NEON / x86-64 SSE2), and Apple Silicon Metal GPU.
+</p>
 
 This monorepo launches with **`packages/sup`** (`sup`, `sup-aot`, `supd`, and `sup-metal`), a unified code search suite covering unindexed streaming CLI search, microsecond AOT trigram-indexed snapshots, Metal GPU scanning, and a multi-version layered Git HTTP search daemon.
 

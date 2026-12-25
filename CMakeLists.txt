@@ -114,6 +114,13 @@ if(SUP_BUILD_DAEMON)
   )
   target_compile_definitions(sup_server PUBLIC CPPHTTPLIB_LISTEN_BACKLOG=512)
   target_compile_options(sup_server PRIVATE -Wall -Wextra -Werror)
+  if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    # GCC 15 libstdc++ <regex> (included by httplib.h) triggers a false-positive
+    # -Wmaybe-uninitialized under RelWithDebInfo + ASan/UBSan.
+    set_source_files_properties("${SUP_ROOT}/src/server/http_server.cpp" PROPERTIES
+      COMPILE_OPTIONS "-Wno-maybe-uninitialized"
+    )
+  endif()
   target_link_libraries(sup_server PUBLIC
     Threads::Threads
     PkgConfig::LIBGIT2
