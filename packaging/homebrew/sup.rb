@@ -1,12 +1,8 @@
-# Homebrew tap formula template for neurovariant/homebrew-sup.
-# Once the v0.1.1 GitHub Release is published, replace the placeholder sha256
-# below with the SHA-256 of the v0.1.1 source tarball:
-#   curl -fsSL https://github.com/neurovariant/Superior/archive/refs/tags/v0.1.1.tar.gz | shasum -a 256
 class Sup < Formula
   desc "NEON/AVX2, AOT trigram, Metal GPU & layered Git code search suite"
   homepage "https://github.com/neurovariant/Superior"
   url "https://github.com/neurovariant/Superior/archive/refs/tags/v0.1.1.tar.gz"
-  sha256 "REPLACE_WITH_V0_1_1_SOURCE_TARBALL_SHA256"
+  sha256 "2453d44e8ea95f62bb13a737cf427c2969a1e9c55a89d42fc93d45975eebafaf"
   license "MIT"
   head "https://github.com/neurovariant/Superior.git", branch: "main"
 
@@ -16,17 +12,22 @@ class Sup < Formula
   depends_on "nlohmann-json" => :build
   depends_on "pkg-config" => :build
 
+  depends_on "abseil"
   depends_on "libgit2"
   depends_on "re2"
   depends_on "zstd"
 
   def install
-    system "cmake", "-S", ".", "-B", "build", *std_cmake_args, "-DCMAKE_BUILD_TYPE=Release"
+    args = std_cmake_args + [
+      "-DCMAKE_BUILD_TYPE=Release",
+      "-DSUP_HTTPLIB_INCLUDE_DIR=#{Formula["cpp-httplib"].opt_include}",
+      "-DSUP_JSON_INCLUDE_DIR=#{Formula["nlohmann-json"].opt_include}",
+      "-DSUP_DOCTEST_INCLUDE_DIR=#{Formula["doctest"].opt_include}",
+    ]
+    system "cmake", "-S", ".", "-B", "build", *args
     targets = %w[sup sup-aot supd]
     targets << "sup-metal" if OS.mac?
     system "cmake", "--build", "build", "--target", *targets
-    # Installs sibling binaries (sup, sup-aot, supd, and sup-metal on macOS) into bin/
-    # and LICENSE into share/licenses/sup/.
     system "cmake", "--install", "build"
   end
 
@@ -37,5 +38,8 @@ class Sup < Formula
     if OS.mac? && Hardware::CPU.arm?
       assert_match "sup-metal #{version}", shell_output("#{bin}/sup gpu --version")
     end
+
+    (testpath/"sample.txt").write("alpha\nBlobStore\nomega\n")
+    assert_equal "1", shell_output("#{bin}/sup -c BlobStore #{testpath}/sample.txt").strip
   end
 end

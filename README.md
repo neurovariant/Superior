@@ -54,7 +54,7 @@ Download the matching `sup-<target>.tar.gz` and `SHA256SUMS` from [GitHub Releas
 
 ### Option 3: Homebrew tap (macOS / Linux — includes `supd`)
 
-Once the `neurovariant/homebrew-sup` tap is published (formula template in [packaging/homebrew/sup.rb](packaging/homebrew/sup.rb)):
+Installs `sup`, `sup-aot`, `supd`, and (on macOS) `sup-metal` together from [`neurovariant/homebrew-sup`](https://github.com/neurovariant/homebrew-sup):
 
 ```sh
 brew tap neurovariant/sup
