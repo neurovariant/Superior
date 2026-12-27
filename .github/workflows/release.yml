@@ -1,0 +1,168 @@
+name: Superior Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Optional tag name to create/update a draft release (leave blank to build artifacts only)'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build CLI (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            target: linux-x86_64
+            cxx: g++-12
+          - os: ubuntu-24.04-arm
+            target: linux-arm64
+            cxx: g++
+          - os: macos-latest
+            target: macos-arm64
+            cxx: clang++
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux CLI build tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ${{ matrix.cxx }} cmake ninja-build
+
+      - name: Install macOS CLI build tools
+        if: runner.os == 'macOS'
+        run: brew install ninja
+
+      - name: Configure and build portable CLI targets
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_COMPILER=${{ matrix.cxx }} \
+            -DSUP_BUILD_DAEMON=OFF
+          if [ "$(uname -s)" = "Darwin" ]; then
+            cmake --build build --target sup sup-aot sup-metal -j4
+          else
+            cmake --build build --target sup sup-aot -j4
+          fi
+          cmake --install build --prefix stage
+
+      - name: Smoke test portable CLI binaries
+        run: |
+          ./stage/bin/sup --version
+          ./stage/bin/sup --help
+          ./stage/bin/sup aot --version
+          ./stage/bin/sup aot --help
+          ./stage/bin/sup -c "BlobStore" packages/sup
+          ./stage/bin/sup aot index --snapshot packages/sup /tmp/smoke.idx
+          ./stage/bin/sup aot -c -I /tmp/smoke.idx "BlobStore"
+          if [ "$(uname -s)" = "Darwin" ]; then
+            ./stage/bin/sup gpu --version
+            ./stage/bin/sup gpu --help
+          fi
+          # Verify graceful hint when supd is not bundled in portable CLI tarball
+          set +e
+          msg="$(./stage/bin/sup serve --version 2>&1)"
+          rc=$?
+          set -e
+          echo "$msg"
+          test "$rc" -eq 127
+          echo "$msg" | grep -q "Docker, Homebrew, or source"
+
+      - name: Verify zero third-party shared library dependencies
+        run: |
+          if [ "$(uname -s)" = "Darwin" ]; then
+            for bin in sup sup-aot sup-metal; do
+              echo "=== otool -L ${bin} ==="
+              otool -L "./stage/bin/${bin}"
+              if otool -L "./stage/bin/${bin}" | grep -q "/opt/homebrew\|/usr/local"; then
+                echo "ERROR: ${bin} links non-system library!"
+                exit 1
+              fi
+            done
+          else
+            for bin in sup sup-aot; do
+              echo "=== ldd ${bin} ==="
+              ldd "./stage/bin/${bin}"
+              if ldd "./stage/bin/${bin}" | grep -qE "libgit2|libzstd|libre2|libabsl"; then
+                echo "ERROR: ${bin} links daemon dependency!"
+                exit 1
+              fi
+            done
+          fi
+
+      - name: Package portable CLI archive
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          pkg_dir="dist/sup-${TARGET}"
+          mkdir -p "${pkg_dir}"
+          cp stage/bin/sup stage/bin/sup-aot "${pkg_dir}/"
+          if [ -f stage/bin/sup-metal ]; then
+            cp stage/bin/sup-metal "${pkg_dir}/"
+          fi
+          cp LICENSE README.md "${pkg_dir}/"
+          tar -C dist -czf "dist/sup-${TARGET}.tar.gz" "sup-${TARGET}"
+          ls -lh "dist/sup-${TARGET}.tar.gz"
+
+      - name: Upload target archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: sup-${{ matrix.target }}
+          path: dist/sup-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download all target archives
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          pattern: sup-*
+          merge-multiple: true
+
+      - name: Copy install script and generate SHA256SUMS
+        run: |
+          cp scripts/install.sh release-assets/install.sh
+          chmod +x release-assets/install.sh
+          (
+            cd release-assets
+            sha256sum sup-*.tar.gz > SHA256SUMS
+            cat SHA256SUMS
+          )
+          ls -lh release-assets
+
+      - name: Upload combined release bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: superior-release-bundle
+          path: release-assets/
+
+      - name: Create or update GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.tag != ''
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.tag }}
+          draft: ${{ github.event_name == 'workflow_dispatch' }}
+          generate_release_notes: true
+          files: |
+            release-assets/sup-*.tar.gz
+            release-assets/SHA256SUMS
+            release-assets/install.sh

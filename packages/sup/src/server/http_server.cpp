@@ -1343,7 +1343,7 @@ struct HttpServer::Impl {
 
       if (expected_token.empty() && config.listen_host != "127.0.0.1" &&
           config.listen_host != "localhost" && config.listen_host != "::1") {
-        std::cerr << "[splm_grepd] WARNING: unauthenticated API on "
+        std::cerr << "[supd] WARNING: unauthenticated API on "
                   << config.listen_host << ":" << bound_port
                   << " allows remote search and layer changes. "
                      "Use --auth-token-file or bind to loopback.\n";

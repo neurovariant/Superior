@@ -21,6 +21,14 @@
 #include <unistd.h>
 #include <vector>
 
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#endif
+
+#ifndef SUP_VERSION
+#define SUP_VERSION "dev"
+#endif
+
 using namespace splm::fast;
 
 namespace {
@@ -128,24 +136,76 @@ void usage(const char* argv0) {
                "  %s gpu [args...]          Run Apple Silicon Metal GPU scanner (sup-metal, macOS)\n"
                "  %s serve [args...]        Run multi-version layered HTTP search daemon (supd)\n"
                "  %s --session [--cache] [-c|-l] [-E|--regex|-P|--pcre2] [-i] [-j N] -I <snapshot>\n"
-               "  %s --batch-count [-E|--regex|-P|--pcre2] [-i] [-j N] (<path> | -I <index>) <pattern>...\n",
-               argv0, argv0, argv0, argv0, argv0, argv0, argv0, argv0);
+               "  %s --batch-count [-E|--regex|-P|--pcre2] [-i] [-j N] (<path> | -I <index>) <pattern>...\n"
+               "  %s -V, --version          Print version information\n"
+               "  %s -h, --help             Print this help message\n",
+               argv0, argv0, argv0, argv0, argv0, argv0, argv0, argv0, argv0, argv0);
+}
+
+std::filesystem::path resolve_self_exe(const char* argv0) {
+  std::error_code ec;
+#if defined(__APPLE__)
+  uint32_t size = 0;
+  _NSGetExecutablePath(nullptr, &size);
+  if (size > 0) {
+    std::string buf(size, '\0');
+    if (_NSGetExecutablePath(buf.data(), &size) == 0) {
+      std::filesystem::path p(buf.c_str());
+      auto canon = std::filesystem::weakly_canonical(p, ec);
+      return ec ? p : canon;
+    }
+  }
+#elif defined(__linux__)
+  auto link_target = std::filesystem::read_symlink("/proc/self/exe", ec);
+  if (!ec && !link_target.empty()) {
+    auto canon = std::filesystem::weakly_canonical(link_target, ec);
+    return ec ? link_target : canon;
+  }
+#endif
+  std::filesystem::path fallback(argv0 ? argv0 : "");
+  if (fallback.has_parent_path()) {
+    auto canon = std::filesystem::weakly_canonical(fallback, ec);
+    if (!ec) return canon;
+  }
+  return fallback;
 }
 
 int exec_sibling(const char* argv0, const char* sibling, int argc, char** argv) {
-  std::filesystem::path exe_path(argv0);
-  std::filesystem::path target =
-      exe_path.has_parent_path() ? (exe_path.parent_path() / sibling)
-                                 : std::filesystem::path(sibling);
+  std::vector<std::filesystem::path> candidates;
+  const std::filesystem::path real_exe = resolve_self_exe(argv0);
+  if (real_exe.has_parent_path()) {
+    candidates.push_back(real_exe.parent_path() / sibling);
+  }
+  const std::filesystem::path raw_exe(argv0 ? argv0 : "");
+  if (raw_exe.has_parent_path()) {
+    const std::filesystem::path raw_target = raw_exe.parent_path() / sibling;
+    if (candidates.empty() || raw_target != candidates.front()) {
+      candidates.push_back(raw_target);
+    }
+  }
+
   std::vector<char*> args;
-  std::string prog = target.string();
-  args.push_back(prog.data());
+  args.reserve(static_cast<size_t>(argc));
+  args.push_back(nullptr);
   for (int i = 2; i < argc; ++i) args.push_back(argv[i]);
   args.push_back(nullptr);
-  if (exe_path.has_parent_path()) {
+
+  for (const auto& candidate : candidates) {
+    std::string prog = candidate.string();
+    args[0] = prog.data();
     ::execv(prog.c_str(), args.data());
   }
+
+  std::string prog(sibling);
+  args[0] = prog.data();
   ::execvp(sibling, args.data());
+  if (std::strcmp(sibling, "supd") == 0 && errno == ENOENT) {
+    std::fprintf(stderr,
+                 "sup serve: 'supd' is not installed beside 'sup' or on PATH.\n"
+                 "Portable CLI release archives ship 'sup' and 'sup-aot' (plus 'sup-metal' on macOS).\n"
+                 "Install 'supd' via Docker, Homebrew, or source: https://github.com/neurovariant/Superior#install\n");
+    return 127;
+  }
   std::fprintf(stderr, "sup: failed to launch '%s': %s\n", sibling, std::strerror(errno));
   return 127;
 }
@@ -220,6 +280,7 @@ int main(int argc, char** argv) try {
     else if (a == "--stats") stats_only = true;
     else if (a == "-j" && i + 1 < argc) opts.threads = std::stoi(argv[++i]);
     else if (a == "-I" && i + 1 < argc) opts.index_path = argv[++i];
+    else if (a == "-V" || a == "--version") { std::printf("sup %s\n", SUP_VERSION); return 0; }
     else if (a == "-h" || a == "--help") { usage(argv[0]); return 0; }
     else pos.push_back(a);
   }
@@ -230,6 +291,13 @@ int main(int argc, char** argv) try {
       throw std::invalid_argument("Use --files [--no-ignore] [-j N] [path | -I <index>]");
     }
     const std::string path = pos.empty() ? "." : pos[0];
+    if (opts.index_path.empty()) {
+      std::error_code ec;
+      if (!std::filesystem::exists(path, ec)) {
+        std::fprintf(stderr, "sup: %s: No such file or directory\n", path.c_str());
+        return 2;
+      }
+    }
     size_t count = 0;
     if (stats_only) {
       count = opts.index_path.empty()
@@ -258,6 +326,13 @@ int main(int argc, char** argv) try {
   if (batch) {
     if ((opts.index_path.empty() && pos.size() < 2) || opts.files_only || stats_only)
       throw std::invalid_argument("--batch-count requires a path or index and one or more patterns");
+    if (opts.index_path.empty()) {
+      std::error_code ec;
+      if (!std::filesystem::exists(pos.front(), ec)) {
+        std::fprintf(stderr, "sup: %s: No such file or directory\n", pos.front().c_str());
+        return 2;
+      }
+    }
     auto counts = opts.index_path.empty()
         ? grep_counts_streaming(pos.front(), {pos.begin() + 1, pos.end()}, opts)
         : grep_counts_indexed(opts.index_path, pos, opts);
@@ -270,6 +345,13 @@ int main(int argc, char** argv) try {
   }
   const std::string pattern = pos[0];
   const std::string path = (pos.size() >= 2) ? pos[1] : ".";
+  if (opts.index_path.empty()) {
+    std::error_code ec;
+    if (!std::filesystem::exists(path, ec)) {
+      std::fprintf(stderr, "sup: %s: No such file or directory\n", path.c_str());
+      return 2;
+    }
+  }
 
   const bool stream_output = (!opts.count_only && !stats_only);
   GrepStats st{};
@@ -298,6 +380,6 @@ int main(int argc, char** argv) try {
   return st.lines_matched > 0 ? 0 : 1;
 }
 catch (const std::exception& e) {
-  std::fprintf(stderr, "splm_grep: %s\n", e.what());
+  std::fprintf(stderr, "sup: %s\n", e.what());
   return 2;
 }

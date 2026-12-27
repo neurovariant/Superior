@@ -17,6 +17,10 @@
 #include <string>
 #include <vector>
 
+#ifndef SUP_VERSION
+#define SUP_VERSION "dev"
+#endif
+
 namespace {
 
 constexpr uint32_t kBytesPerThread = 128u;
@@ -256,18 +260,71 @@ double percentile(std::vector<double> vals, double p) {
   return vals[lo] * (1.0 - frac) + vals[hi] * frac;
 }
 
+void print_usage(FILE* out, const char* prog) {
+  std::fprintf(
+      out,
+      "sup-metal (Superior) - Apple Silicon Metal GPU benchmark scanner\n"
+      "Prints JSON timings and match counts (not matching lines).\n"
+      "Usage:\n"
+      "  %s <corpus_dir> <iters> <scale> <ci:0|1>:<pattern>...\n"
+      "  %s -V, --version   Show version information\n"
+      "  %s -h, --help      Show this help message\n",
+      prog, prog, prog);
+}
+
+std::string json_escape(const std::string& s) {
+  std::string out;
+  out.reserve(s.size() + 8);
+  for (unsigned char c : s) {
+    switch (c) {
+      case '"':  out += "\\\""; break;
+      case '\\': out += "\\\\"; break;
+      case '\b': out += "\\b"; break;
+      case '\f': out += "\\f"; break;
+      case '\n': out += "\\n"; break;
+      case '\r': out += "\\r"; break;
+      case '\t': out += "\\t"; break;
+      default:
+        if (c < 0x20u) {
+          char buf[8];
+          std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(c));
+          out += buf;
+        } else {
+          out.push_back(static_cast<char>(c));
+        }
+        break;
+    }
+  }
+  return out;
+}
+
 }  // namespace
 
-int main(int argc, char** argv) {
+int main(int argc, char** argv) try {
   @autoreleasepool {
+    if (argc >= 2) {
+      const std::string arg1 = argv[1];
+      if (arg1 == "-V" || arg1 == "--version") {
+        std::printf("sup-metal %s\n", SUP_VERSION);
+        return 0;
+      }
+      if (arg1 == "-h" || arg1 == "--help") {
+        print_usage(stdout, argv[0]);
+        return 0;
+      }
+    }
+
     if (argc < 4) {
-      std::fprintf(stderr,
-                   "Usage: %s <corpus_dir> <iters> <scale> <ci:0|1>:<pattern>...\n",
-                   argv[0]);
+      print_usage(stderr, argv[0]);
       return 2;
     }
 
     const std::filesystem::path corpus_dir = argv[1];
+    std::error_code dir_ec;
+    if (!std::filesystem::is_directory(corpus_dir, dir_ec)) {
+      std::fprintf(stderr, "sup-metal: %s: No such directory\n", corpus_dir.c_str());
+      return 2;
+    }
     const int iters = std::max(1, std::atoi(argv[2]));
     const int scale = std::max(1, std::atoi(argv[3]));
 
@@ -279,12 +336,20 @@ int main(int argc, char** argv) {
     for (int i = 4; i < argc; ++i) {
       std::string arg = argv[i];
       size_t colon = arg.find(':');
+      QuerySpec q;
       if (colon == std::string::npos) {
-        queries.push_back(QuerySpec{false, arg});
+        q = QuerySpec{false, arg};
       } else {
         bool ci = (arg.substr(0, colon) == "1");
-        queries.push_back(QuerySpec{ci, arg.substr(colon + 1)});
+        q = QuerySpec{ci, arg.substr(colon + 1)};
       }
+      if (q.pattern.size() > 128u) {
+        std::fprintf(stderr,
+                     "sup-metal: pattern length %zu exceeds 128-byte kernel limit\n",
+                     q.pattern.size());
+        return 2;
+      }
+      queries.push_back(std::move(q));
     }
 
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
@@ -434,11 +499,12 @@ int main(int argc, char** argv) {
         last_files = fcnt;
       }
 
+      const std::string esc_pat = json_escape(queries[qi].pattern);
       std::printf(
           "    {\"pattern\": \"%s\", \"ci\": %s, \"match_lines\": %u, "
           "\"match_files\": %u, \"wall_p50_us\": %.2f, \"wall_min_us\": %.2f, "
           "\"wall_max_us\": %.2f, \"gpu_p50_us\": %.2f}%s\n",
-          queries[qi].pattern.c_str(), queries[qi].ci ? "true" : "false",
+          esc_pat.c_str(), queries[qi].ci ? "true" : "false",
           last_lines, last_files, percentile(q_wall_us, 50.0),
           percentile(q_wall_us, 0.0), percentile(q_wall_us, 100.0),
           percentile(q_gpu_us, 50.0), (qi + 1 < queries.size()) ? "," : "");
@@ -511,4 +577,7 @@ int main(int argc, char** argv) {
     std::printf("}\n");
     return 0;
   }
+} catch (const std::exception& e) {
+  std::fprintf(stderr, "sup-metal: %s\n", e.what());
+  return 2;
 }

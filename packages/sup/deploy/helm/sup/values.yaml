@@ -1,7 +1,8 @@
 replicaCount: 1
 
 image:
-  repository: ghcr.io/splm/splm-grepd
+  # Override with a custom registry or a local build from the repository Dockerfile.
+  repository: ghcr.io/neurovariant/superior-supd
   pullPolicy: IfNotPresent
   # Defaults to Chart appVersion when empty.
   tag: ""

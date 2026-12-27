@@ -21,6 +21,10 @@
 #include <unistd.h>
 #include <vector>
 
+#ifndef SUP_VERSION
+#define SUP_VERSION "dev"
+#endif
+
 using namespace splm::grep_v2;
 
 namespace {
@@ -52,15 +56,17 @@ void writev_all(int fd, std::vector<struct iovec>& iovs) {
 void usage(const char* argv0) {
   std::fprintf(
       stderr,
-      "splm_grep_v2_aot (SPLM V2) - Zero-MLX AOT Neural-Planned Adaptive Code Search\n"
+      "sup-aot (Superior) - Zero-MLX AOT Neural-Planned Adaptive Code Search\n"
       "Usage:\n"
       "  %s [-E|--regex|-P|--pcre2] [-i] [-c] [-l] [--no-ignore] [-j N] [-I <idx>] [--policy-weights <p>] [--stats] [--explain] <pattern> [path]\n"
       "  %s --files [--no-ignore] [-j N] [--stats] [path | -I <index>]\n"
       "  %s index [--snapshot] [--compress] [--line-index] [--no-ignore] [-j N] <dir> <output.idx>\n"
       "  %s --session [--cache] [--session-stats] [-c|-l] [-E|--regex|-P|--pcre2] [-i] [-j N] [--policy-weights <p>] -I <snapshot>\n"
       "  %s --micro-bench [--check-all-algos] [--iters N] [-c|-l] [-E|-P] [-i] [--policy-weights <p>] -I <snapshot> <pattern>...\n"
-      "  %s --batch-count [-E|--regex|-P|--pcre2] [-i] [-j N] [--policy-weights <p>] (<path> | -I <index>) <pattern>...\n",
-      argv0, argv0, argv0, argv0, argv0, argv0);
+      "  %s --batch-count [-E|--regex|-P|--pcre2] [-i] [-j N] [--policy-weights <p>] (<path> | -I <index>) <pattern>...\n"
+      "  %s -V, --version\n"
+      "  %s -h, --help\n",
+      argv0, argv0, argv0, argv0, argv0, argv0, argv0, argv0);
 }
 
 int run_micro_bench(const GrepV2Options& base_opts,
@@ -362,6 +368,7 @@ int main(int argc, char** argv) try {
     else if (a == "--force-scan" && i + 1 < argc) opts.forced_scan = std::stoi(argv[++i]);
     else if (a == "--force-index" && i + 1 < argc) opts.forced_index = std::stoi(argv[++i]);
     else if (a == "--force-threads" && i + 1 < argc) opts.forced_threads = std::stoi(argv[++i]);
+    else if (a == "-V" || a == "--version") { std::printf("sup-aot %s\n", SUP_VERSION); return 0; }
     else if (a == "-h" || a == "--help") { usage(argv[0]); return 0; }
     else pos.push_back(a);
   }
@@ -458,6 +465,6 @@ int main(int argc, char** argv) try {
   }
   return st.lines_matched > 0 ? 0 : 1;
 } catch (const std::exception& e) {
-  std::fprintf(stderr, "splm_grep_v2_aot error: %s\n", e.what());
+  std::fprintf(stderr, "sup-aot error: %s\n", e.what());
   return 2;
 }

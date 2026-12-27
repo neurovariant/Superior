@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(Superior VERSION 0.1.0 LANGUAGES C CXX)
+project(Superior VERSION 0.1.1 LANGUAGES C CXX)
 
 if(APPLE)
   enable_language(OBJCXX)
@@ -11,6 +11,8 @@ set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+include(GNUInstallDirs)
 
 if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
@@ -30,8 +32,10 @@ add_executable(sup
   "${SUP_ROOT}/src/fast/grep_index.cpp"
 )
 target_include_directories(sup PRIVATE "${SUP_ROOT}/include")
+target_compile_definitions(sup PRIVATE SUP_VERSION="${PROJECT_VERSION}")
 target_compile_options(sup PRIVATE -O3 -Wall -Wextra -Wno-unused-parameter)
 target_link_libraries(sup PRIVATE Threads::Threads)
+install(TARGETS sup RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
 
 # ------------------------------------------------------------------------------
 # 2. sup-aot: Zero-Dependency AOT Neural-Planned Snapshot Search Engine
@@ -47,9 +51,13 @@ add_executable(sup-aot
   "${SUP_ROOT}/src/fast/grep_index.cpp"
 )
 target_include_directories(sup-aot PRIVATE "${SUP_ROOT}/include")
-target_compile_definitions(sup-aot PRIVATE SPLM_GREP_V2_AOT_ONLY=1)
+target_compile_definitions(sup-aot PRIVATE
+  SPLM_GREP_V2_AOT_ONLY=1
+  SUP_VERSION="${PROJECT_VERSION}"
+)
 target_compile_options(sup-aot PRIVATE -O3 -Wall -Wextra -Wno-unused-parameter)
 target_link_libraries(sup-aot PRIVATE Threads::Threads)
+install(TARGETS sup-aot RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
 
 # ------------------------------------------------------------------------------
 # 3. sup-metal: Apple Silicon Metal GPU Coalesced SWAR Scanner (macOS only)
@@ -58,8 +66,10 @@ if(APPLE)
   add_executable(sup-metal
     "${SUP_ROOT}/src/cli/sup_metal.mm"
   )
+  target_compile_definitions(sup-metal PRIVATE SUP_VERSION="${PROJECT_VERSION}")
   target_compile_options(sup-metal PRIVATE -O3 -fobjc-arc -Wall -Wextra -Werror)
   target_link_libraries(sup-metal PRIVATE "-framework Metal" "-framework Foundation")
+  install(TARGETS sup-metal RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
 endif()
 
 # ------------------------------------------------------------------------------
@@ -134,8 +144,10 @@ if(SUP_BUILD_DAEMON)
   endif()
 
   add_executable(supd "${SUP_ROOT}/src/cli/supd.cpp")
+  target_compile_definitions(supd PRIVATE SUP_VERSION="${PROJECT_VERSION}")
   target_compile_options(supd PRIVATE -Wall -Wextra -Werror)
   target_link_libraries(supd PRIVATE sup_server)
+  install(TARGETS supd RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
 
   enable_testing()
   add_executable(sup_server_tests
@@ -157,3 +169,7 @@ if(SUP_BUILD_DAEMON)
   )
   add_test(NAME sup_server_tests COMMAND sup_server_tests)
 endif()
+
+install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE"
+  DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/sup"
+)

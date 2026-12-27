@@ -9,6 +9,10 @@
 #include <string_view>
 #include <thread>
 
+#ifndef SUP_VERSION
+#define SUP_VERSION "dev"
+#endif
+
 namespace {
 
 volatile std::sig_atomic_t g_shutdown_signal = 0;
@@ -27,6 +31,7 @@ void print_usage(std::ostream& out, const char* prog) {
       << "  --max-rss-mb <MiB>            RSS memory budget in MiB for layer loads (default: 0 = unlimited)\n"
       << "  --auth-token-file <path>      Optional bearer token file for /api/* auth\n"
       << "  --threads <N>                 Worker thread cap (respects 1-CPU pods; default: hw_concurrency)\n"
+      << "  -V, --version                 Show version information\n"
       << "  -h, --help                    Show this help message\n";
 }
 
@@ -63,6 +68,10 @@ int main(int argc, char** argv) {
     std::string_view arg(argv[i]);
     if (arg == "-h" || arg == "--help") {
       print_usage(std::cout, argv[0]);
+      return 0;
+    }
+    if (arg == "-V" || arg == "--version") {
+      std::cout << "supd " << SUP_VERSION << "\n";
       return 0;
     }
 
@@ -134,7 +143,7 @@ int main(int argc, char** argv) {
     splm::server::HttpServer server(cfg);
     server.start();
 
-    std::cerr << "[splm_grepd] listening on " << server.listen_host() << ":"
+    std::cerr << "[supd] listening on " << server.listen_host() << ":"
               << server.bound_port() << " (data_dir=" << cfg.data_dir.string()
               << ", timeout_ms=" << cfg.query_timeout_ms
               << ", max_rss_mb=" << cfg.max_rss_mb
@@ -147,21 +156,21 @@ int main(int argc, char** argv) {
         reported_ready = true;
         const size_t n_layers =
             server.catalog() ? server.catalog()->layer_count() : 0u;
-        std::cerr << "[splm_grepd] ready (" << n_layers
+        std::cerr << "[supd] ready (" << n_layers
                   << " layer(s) loaded)\n";
       }
       std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
 
     if (g_shutdown_signal != 0) {
-      std::cerr << "[splm_grepd] received signal " << g_shutdown_signal
+      std::cerr << "[supd] received signal " << g_shutdown_signal
                 << ", shutting down gracefully...\n";
     }
     server.stop();
-    std::cerr << "[splm_grepd] shutdown complete.\n";
+    std::cerr << "[supd] shutdown complete.\n";
     return 0;
   } catch (const std::exception& e) {
-    std::cerr << "[splm_grepd] fatal: " << e.what() << "\n";
+    std::cerr << "[supd] fatal: " << e.what() << "\n";
     return 1;
   }
 }
