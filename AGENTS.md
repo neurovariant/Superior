@@ -33,6 +33,7 @@ Always choose the narrowest sandbox that fits the user's request:
 - One repository (safest default): `["mcp", "/abs/path/to/repo"]` or `["mcp"]` (locks to current working directory).
 - Multiple repositories: `["mcp", "/abs/path/repoA", "/abs/path/repoB"]`.
 - Any readable local repository (only when the user asks for one global config): `["mcp", "--allow-any"]`.
+- For user-level global configs, pass `--allow-any` or explicit paths because some harnesses start MCP servers outside your repository directory.
 
 ### Claude Code
 ```sh
@@ -44,7 +45,17 @@ claude mcp add superior -- sup mcp --allow-any
 codex mcp add superior -- sup mcp --allow-any
 ```
 
-### Cursor, Antigravity, OpenCode, or JSON MCP config
+### Gemini CLI
+```sh
+gemini mcp add -s user superior sup mcp --allow-any
+```
+
+### OpenCode
+```sh
+opencode mcp add --global superior -- sup mcp --allow-any
+```
+
+### Cursor, Antigravity, Windsurf, or generic `mcpServers` JSON config
 ```json
 {
   "mcpServers": {

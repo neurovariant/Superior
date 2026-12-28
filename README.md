@@ -72,6 +72,8 @@ By default, bare `sup mcp` restricts access to the current working directory.
 
 ### Setup commands
 
+For user-level global configs, pass `--allow-any` or explicit repository paths because some harnesses start MCP servers outside your project directory.
+
 **Claude Code:**
 
 ```sh
@@ -84,7 +86,19 @@ claude mcp add superior -- sup mcp --allow-any
 codex mcp add superior -- sup mcp --allow-any
 ```
 
-**Cursor, Antigravity, OpenCode, or JSON MCP config:**
+**Gemini CLI:**
+
+```sh
+gemini mcp add -s user superior sup mcp --allow-any
+```
+
+**OpenCode:**
+
+```sh
+opencode mcp add --global superior -- sup mcp --allow-any
+```
+
+**Cursor, Antigravity, Windsurf, or generic `mcpServers` JSON config:**
 
 ```json
 {
