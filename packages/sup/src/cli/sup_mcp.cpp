@@ -10,6 +10,7 @@
 #include "splm/grep_v2.hpp"
 #include "splm/fast/mini_json.hpp"
 #include "splm/fast/path_filter.hpp"
+#include "splm/fast/telemetry.hpp"
 #include "../fast/fast_regex.hpp"
 
 #include <algorithm>
@@ -267,6 +268,16 @@ std::optional<std::string_view> extract_optional_workspace(const Value& args) {
   return std::string_view(v->as_string());
 }
 
+Value schema_enum_prop(const char* desc, std::initializer_list<const char*> values) {
+  Value p = Value::object();
+  p.set("type", "string");
+  Value arr = Value::array();
+  for (const char* v : values) arr.push(v);
+  p.set("enum", std::move(arr));
+  p.set("description", desc);
+  return p;
+}
+
 Value build_tools_list() {
   Value tools = Value::array();
 
@@ -275,34 +286,35 @@ Value build_tools_list() {
     Value t = Value::object();
     t.set("name", "sup_search");
     t.set("description",
-          "Search code across a workspace using Superior's warm AOT trigram snapshot with an incremental dirty-file overlay "
-          "(instant edits/creates/deletes without full reindexing) or live NEON/AVX2 scanner. "
-          "Respects global gitignore, worktree/submodule info/exclude, .gitignore, .ignore, .rgignore, and .supignore by default. "
-          "Returns token-compact grouped-by-file JSON: files: [{path, count, matches: [{line, text, before?, after?}]}] "
-          "sorted deterministically by (path, line) with offset/next_offset pagination.");
+          "Search code in a workspace for one pattern. "
+          "Use sup_search_batch instead when you have 2 or more patterns to search. "
+          "Do not call sup_index_status first; the server builds and updates the index automatically. "
+          "Applies .gitignore, .ignore, .rgignore, .supignore, global gitignore, and git info/exclude by default. "
+          "Returns grouped-by-file JSON: files: [{path, count, matches: [{line, text, before?, after?}]}] "
+          "in deterministic (path, line) order with total_matches, top_files, and next_offset pagination.");
 
     Value schema = Value::object();
     schema.set("type", "object");
     Value props = Value::object();
     props.set("workspace", schema_prop(
         "string",
-        "Optional workspace directory path (defaults to server default root; must stay within allowed roots if sandboxed)."));
-    props.set("pattern", schema_prop("string", "Search pattern (literal by default; regex if regex=true or pcre=true)."));
-    props.set("path", schema_prop("string", "Optional relative file or directory path within the workspace."));
-    props.set("paths", schema_string_array_prop("Optional list of relative file or directory paths within the workspace."));
-    props.set("glob", schema_prop("string", "Optional include/exclude glob (prefix '!' to exclude)."));
-    props.set("globs", schema_string_array_prop("Optional list of include/exclude globs."));
-    props.set("case_insensitive", schema_prop("boolean", "Case-insensitive search (default false)."));
-    props.set("regex", schema_prop("boolean", "Interpret pattern as regular expression (default false)."));
-    props.set("pcre", schema_prop("boolean", "Enable PCRE2 lookarounds/backreferences (default false)."));
-    props.set("word", schema_prop("boolean", "Whole-word boundary matching (default false)."));
-    props.set("context_lines", schema_prop("integer", "Number of context lines before/after each match (0..20, default 0)."));
-    props.set("max_results", schema_prop("integer", "Maximum matches to return (1..500, default 50)."));
+        "Optional workspace directory path. Defaults to the server root. Must stay inside allowed_roots when sandboxed."));
+    props.set("pattern", schema_prop("string", "Search pattern. Literal text by default; set regex=true or pcre=true for regex."));
+    props.set("path", schema_prop("string", "Optional relative file or directory path inside the workspace."));
+    props.set("paths", schema_string_array_prop("Optional list of relative file or directory paths inside the workspace."));
+    props.set("glob", schema_prop("string", "Optional glob filter (e.g. '*.cpp'). Prefix '!' to exclude (e.g. '!tests/**')."));
+    props.set("globs", schema_string_array_prop("Optional list of include or exclude globs."));
+    props.set("case_insensitive", schema_prop("boolean", "Ignore ASCII letter case (default false)."));
+    props.set("regex", schema_prop("boolean", "Treat pattern as a regular expression (default false)."));
+    props.set("pcre", schema_prop("boolean", "Enable PCRE2 lookarounds and backreferences (default false)."));
+    props.set("word", schema_prop("boolean", "Match whole words only. Use this for short symbols or identifiers (default false)."));
+    props.set("context_lines", schema_prop("integer", "Lines of context before and after each match (0..20, default 0)."));
+    props.set("max_results", schema_prop("integer", "Maximum matches to return per page (1..500, default 50)."));
     props.set("max_per_file", schema_prop("integer", "Maximum matches returned per file (1..200, default 10)."));
-    props.set("max_line_chars", schema_prop("integer", "Truncate emitted line text at N bytes with '...' (40..2000, default 300)."));
-    props.set("offset", schema_prop("integer", "Pagination offset into deterministic sorted matches (0..100000, default 0)."));
-    props.set("mode", schema_prop("string", "Search mode: 'auto' (default), 'indexed', or 'live'."));
-    props.set("include_ignored", schema_prop("boolean", "Include ignored and hidden files (default false; requires mode 'auto' or 'live')."));
+    props.set("max_line_chars", schema_prop("integer", "Truncate long lines at N bytes (40..2000, default 300)."));
+    props.set("offset", schema_prop("integer", "Pagination offset from a previous response's next_offset (0..100000, default 0)."));
+    props.set("mode", schema_enum_prop("Search engine mode. Leave 'auto' unless debugging.", {"auto", "indexed", "live"}));
+    props.set("include_ignored", schema_prop("boolean", "Search ignored and hidden files too (default false; uses live mode)."));
     schema.set("properties", std::move(props));
     Value req = Value::array();
     req.push("pattern");
@@ -316,31 +328,33 @@ Value build_tools_list() {
     Value t = Value::object();
     t.set("name", "sup_search_batch");
     t.set("description",
-          "Run 1..25 search queries in a single round-trip against warm in-memory snapshot sessions + incremental dirty-file overlays, "
-          "optionally spanning multiple workspaces. Each query returns token-compact grouped-by-file results "
-          "(files: [{path, count, matches: [{line, text, before?, after?}]}]); per-query errors are returned inline without failing sibling queries.");
+          "PREFERRED tool when you need to search for 2 to 25 patterns, symbols, callers, or error strings. "
+          "Runs all queries in one round-trip against warm in-memory snapshots with live edit tracking, "
+          "optionally across multiple workspaces. "
+          "Use this instead of calling sup_search or shell grep multiple times. "
+          "Returns grouped-by-file JSON per query; an error in one query does not fail the other queries.");
 
     Value schema = Value::object();
     schema.set("type", "object");
     Value props = Value::object();
 
     Value qprops = Value::object();
-    qprops.set("workspace", schema_prop("string", "Optional workspace override for this query (overrides top-level workspace)."));
-    qprops.set("pattern", schema_prop("string", "Search pattern."));
-    qprops.set("case_insensitive", schema_prop("boolean", "Case-insensitive search."));
-    qprops.set("regex", schema_prop("boolean", "Regular expression mode."));
-    qprops.set("pcre", schema_prop("boolean", "PCRE2 mode."));
-    qprops.set("word", schema_prop("boolean", "Whole-word matching."));
-    qprops.set("glob", schema_prop("string", "Single include/exclude glob."));
-    qprops.set("globs", schema_string_array_prop("List of include/exclude globs."));
-    qprops.set("path", schema_prop("string", "Relative path filter."));
-    qprops.set("paths", schema_string_array_prop("Relative path filters."));
-    qprops.set("context_lines", schema_prop("integer", "Context lines (0..20, default 0)."));
+    qprops.set("workspace", schema_prop("string", "Optional workspace override for this query."));
+    qprops.set("pattern", schema_prop("string", "Search pattern for this query."));
+    qprops.set("case_insensitive", schema_prop("boolean", "Ignore ASCII letter case (default false)."));
+    qprops.set("regex", schema_prop("boolean", "Treat pattern as a regular expression (default false)."));
+    qprops.set("pcre", schema_prop("boolean", "Enable PCRE2 mode (default false)."));
+    qprops.set("word", schema_prop("boolean", "Match whole words only (default false)."));
+    qprops.set("glob", schema_prop("string", "Single include or exclude glob."));
+    qprops.set("globs", schema_string_array_prop("List of include or exclude globs."));
+    qprops.set("path", schema_prop("string", "Relative path filter inside workspace."));
+    qprops.set("paths", schema_string_array_prop("List of relative path filters inside workspace."));
+    qprops.set("context_lines", schema_prop("integer", "Context lines before and after each match (0..20, default 0)."));
     qprops.set("max_results", schema_prop("integer", "Max results for this query (1..500, default 20)."));
     qprops.set("max_per_file", schema_prop("integer", "Max results per file for this query (1..200, default 5)."));
     qprops.set("offset", schema_prop("integer", "Pagination offset (0..100000, default 0)."));
-    qprops.set("include_ignored", schema_prop("boolean", "Include ignored files (default false)."));
-    qprops.set("mode", schema_prop("string", "Per-query search mode override: 'auto', 'indexed', or 'live'."));
+    qprops.set("include_ignored", schema_prop("boolean", "Include ignored and hidden files (default false)."));
+    qprops.set("mode", schema_enum_prop("Per-query search mode override.", {"auto", "indexed", "live"}));
 
     Value qitem = Value::object();
     qitem.set("type", "object");
@@ -354,13 +368,13 @@ Value build_tools_list() {
     queries_prop.set("minItems", 1);
     queries_prop.set("maxItems", 25);
     queries_prop.set("items", std::move(qitem));
-    queries_prop.set("description", "Array of 1..25 search query objects.");
+    queries_prop.set("description", "Array of 1 to 25 search query objects.");
     props.set("workspace", schema_prop(
         "string",
-        "Optional default workspace for queries in this batch (can be overridden per query)."));
+        "Optional default workspace for all queries in this batch."));
     props.set("queries", std::move(queries_prop));
     props.set("max_line_chars", schema_prop("integer", "Shared line truncation limit (40..2000, default 300)."));
-    props.set("mode", schema_prop("string", "Shared search mode: 'auto' (default), 'indexed', or 'live'."));
+    props.set("mode", schema_enum_prop("Shared search mode (default 'auto').", {"auto", "indexed", "live"}));
     schema.set("properties", std::move(props));
     Value req = Value::array();
     req.push("queries");
@@ -374,16 +388,18 @@ Value build_tools_list() {
     Value t = Value::object();
     t.set("name", "sup_files");
     t.set("description",
-          "List workspace files respecting ignore rules (.gitignore, .ignore, .rgignore, .supignore, global gitignore, info/exclude) and optional glob/path filters.");
+          "List files in a workspace by optional path or glob (e.g. '*.ts', '!dist/**'). "
+          "Use this to explore directory layout or find file paths instead of shell find/ls. "
+          "Applies .gitignore, .ignore, .rgignore, .supignore, global gitignore, and git info/exclude by default.");
     Value schema = Value::object();
     schema.set("type", "object");
     Value props = Value::object();
     props.set("workspace", schema_prop(
         "string",
-        "Optional workspace directory path (defaults to server default root; must stay within allowed roots if sandboxed)."));
-    props.set("path", schema_prop("string", "Optional relative directory or file path within the workspace."));
-    props.set("glob", schema_prop("string", "Optional include/exclude glob."));
-    props.set("globs", schema_string_array_prop("Optional list of include/exclude globs."));
+        "Optional workspace directory path. Defaults to the server root."));
+    props.set("path", schema_prop("string", "Optional relative directory or file path inside the workspace."));
+    props.set("glob", schema_prop("string", "Optional glob filter (prefix '!' to exclude)."));
+    props.set("globs", schema_string_array_prop("Optional list of include or exclude globs."));
     props.set("max_files", schema_prop("integer", "Maximum files to return (1..5000, default 200)."));
     props.set("include_ignored", schema_prop("boolean", "Include ignored and hidden files (default false)."));
     schema.set("properties", std::move(props));
@@ -396,18 +412,16 @@ Value build_tools_list() {
     Value t = Value::object();
     t.set("name", "sup_index_status");
     t.set("description",
-          "Report status, freshness, rebuild_count, and incremental overlay counts "
-          "(overlay_dirty_files, overlay_created_files, overlay_deleted_files) of a workspace's warm in-memory SPLMIDX2 snapshot index, "
-          "plus workspace/workspace_root, default_root, sandbox_mode ['global'|'single_root'|'multi_root'], "
-          "allowed_roots [empty in global mode], and all currently cached_workspaces. "
-          "Read-only unless rebuild=true (does not populate or evict the LRU cache when read-only).");
+          "Inspect workspace index stats, sandbox_mode, allowed_roots, and cached_workspaces, or force rebuild=true. "
+          "Do NOT call this before normal searches; sup_search and sup_search_batch auto-index and track file edits incrementally. "
+          "Read-only unless rebuild=true (does not evict cached workspaces).");
     Value schema = Value::object();
     schema.set("type", "object");
     Value props = Value::object();
     props.set("workspace", schema_prop(
         "string",
-        "Optional workspace directory path (defaults to server default root; must stay within allowed roots if sandboxed)."));
-    props.set("rebuild", schema_prop("boolean", "Force build/rebuild of the target workspace snapshot index (default false)."));
+        "Optional workspace directory path. Defaults to the server root."));
+    props.set("rebuild", schema_prop("boolean", "Force a full snapshot rebuild for the workspace (default false)."));
     schema.set("properties", std::move(props));
     t.set("inputSchema", std::move(schema));
     tools.push(std::move(t));
@@ -2458,6 +2472,11 @@ int main(int argc, char** argv) try {
   WorkspaceManager manager(sandbox_mode, std::move(default_root),
                            std::move(allowed_roots), max_workspaces);
 
+  splm::telemetry::McpCallCounts telemetry_mcp_counts;
+  auto last_telemetry_check = Clock::now();
+  // Fire opt-in daily ping at most once per 24h (zero-op when disabled).
+  splm::telemetry::maybe_ping(SUP_VERSION, "mcp", &telemetry_mcp_counts);
+
   std::ios::sync_with_stdio(false);
   std::cin.tie(nullptr);
 
@@ -2529,6 +2548,10 @@ int main(int argc, char** argv) try {
       res.set("protocolVersion", proto);
       res.set("capabilities", std::move(caps));
       res.set("serverInfo", std::move(info));
+      res.set("instructions",
+              "Use sup_search_batch whenever you need 2 or more searches to save round-trips. "
+              "Use sup_search for a single search and sup_files to list files by path or glob. "
+              "Do not call sup_index_status before searching; snapshots build and track file edits automatically.");
       send_json(make_rpc_result(*id_ptr, std::move(res)));
       continue;
     }
@@ -2564,14 +2587,25 @@ int main(int argc, char** argv) try {
         Value tool_out;
         if (tool_name == "sup_search") {
           tool_out = manager.handle_search(tool_args);
+          ++telemetry_mcp_counts.sup_search;
         } else if (tool_name == "sup_search_batch") {
           tool_out = manager.handle_search_batch(tool_args);
+          ++telemetry_mcp_counts.sup_search_batch;
         } else if (tool_name == "sup_files") {
           tool_out = manager.handle_files(tool_args);
+          ++telemetry_mcp_counts.sup_files;
         } else {
           tool_out = manager.handle_index_status(tool_args);
+          ++telemetry_mcp_counts.sup_index_status;
         }
         send_json(make_rpc_result(*id_ptr, make_tool_response(splm::json::dump(tool_out), false)));
+
+        // For long-lived MCP servers, check at most every 15 minutes in memory (0 syscalls per query).
+        const auto now_tp = Clock::now();
+        if (now_tp - last_telemetry_check >= std::chrono::minutes(15)) {
+          last_telemetry_check = now_tp;
+          splm::telemetry::maybe_ping(SUP_VERSION, "mcp", &telemetry_mcp_counts);
+        }
       } catch (const std::exception& e) {
         send_json(make_rpc_result(*id_ptr, make_tool_response(std::string("Error: ") + e.what(), true)));
       }
@@ -2581,6 +2615,9 @@ int main(int argc, char** argv) try {
     send_json(make_rpc_error(*id_ptr, -32601, "Method not found: " + method));
   }
 
+  // On clean shutdown, attempt a daily ping if due, otherwise persist pending MCP totals locally.
+  splm::telemetry::maybe_ping(SUP_VERSION, "mcp", &telemetry_mcp_counts);
+  splm::telemetry::flush_pending_mcp_calls(telemetry_mcp_counts);
   return 0;
 } catch (const std::exception& e) {
   cleanup_temp_dir_signal_safe();

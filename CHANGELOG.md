@@ -2,6 +2,16 @@
 
 All notable changes to `Superior` are documented in this file.
 
+## [0.3.1] - 2026-12-28
+
+### Added
+- **Opt-in privacy-first telemetry (`sup telemetry`):** Zero-dependency `sup telemetry [status|on|off|reset]` (strictly off by default, respects `DO_NOT_TRACK=1`, `SUP_TELEMETRY=0`, and `CI=true`, detached 1x/24h ping, daily integer `sup-mcp` tool call totals, never collects queries, paths, repo names, or code) plus an open-source Cloudflare Worker + D1 collector in `telemetry/`.
+- **All-format download tracking & stats CLI:** Releases now publish `superior-<tag>-src.tar.gz` so Homebrew installs are counted alongside `curl | sh` and tarball downloads; added `scripts/stats.py` to summarize all install formats, GitHub 14-day traffic, and optional telemetry metrics (with `--log` daily JSONL archiving).
+- **Agent guide (`AGENTS.md`) & MCP `initialize` instructions:** Added `AGENTS.md` with copy-paste setup commands for Claude Code, Codex, Cursor, Antigravity, and OpenCode, explicit tool-selection guidance, `enum` schema constraints on `mode`, and MCP `initialize.instructions`.
+
+### Changed
+- **Minimal Simplified Technical English `README.md`:** Rewrote `README.md` for faster human scanning and clearer AI agent onboarding.
+
 ## [0.3.0] - 2026-12-28
 
 ### Breaking Changes

@@ -11,6 +11,7 @@
 #include "splm/grep_v2.hpp"
 #include "splm/fast/mini_json.hpp"
 #include "splm/fast/path_filter.hpp"
+#include "splm/fast/telemetry.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -178,7 +179,8 @@ void usage(const char* argv0) {
       "  %s index <dir> <output.idx>\n"
       "  %s --files [flags] [path... | -I <index>]\n"
       "  %s mcp [root...]\n"
-      "  %s serve [args...]\n\n"
+      "  %s serve [args...]\n"
+      "  %s telemetry [on|off|status|reset]\n\n"
       "Flags:\n"
       "  -i, --ignore-case          Case-insensitive search\n"
       "  -w, --word-regexp          Whole-word boundary matching\n"
@@ -193,7 +195,7 @@ void usage(const char* argv0) {
       "  -j <N>                     Number of worker threads\n"
       "  -V, --version              Print version\n"
       "  -h, --help                 Print this help message\n",
-      SUP_VERSION, argv0, argv0, argv0, argv0, argv0, argv0);
+      SUP_VERSION, argv0, argv0, argv0, argv0, argv0, argv0, argv0);
 }
 
 std::filesystem::path resolve_self_exe(const char* argv0) {
@@ -579,6 +581,21 @@ int main(int argc, char** argv) try {
   if (cmd1 == "mcp") {
     return exec_sibling(argv[0], "sup-mcp", argc, argv);
   }
+  if (cmd1 == "telemetry") {
+    return splm::telemetry::run_cli_command(argc, argv, SUP_VERSION);
+  }
+
+  // Trigger opt-in telemetry at most once per 24h after normal CLI execution completes
+  // (never during --help, --version, telemetry, or exec_sibling subcommands).
+  struct TelemetryExitGuard {
+    bool active = false;
+    ~TelemetryExitGuard() {
+      if (active) {
+        std::fflush(stdout);
+        splm::telemetry::maybe_ping(SUP_VERSION, "cli");
+      }
+    }
+  } telemetry_guard;
 
   if (cmd1 == "index") {
     v2::GrepV2Options opts;
@@ -610,6 +627,7 @@ int main(int argc, char** argv) try {
       return 1;
     }
     auto st = v2::build_trigram_index_v2(pos[0], pos[1], opts);
+    telemetry_guard.active = true;
     std::printf("Indexed %zu files (%.1f MB) -> %s (%.1f MB, %zu unique trigrams, %zu postings) in %.1f ms\n",
                 st.files_indexed, static_cast<double>(st.bytes_indexed) / (1024.0 * 1024.0),
                 pos[1].c_str(), static_cast<double>(st.index_bytes) / (1024.0 * 1024.0),
@@ -773,6 +791,8 @@ int main(int argc, char** argv) try {
 
     pos.push_back(a);
   }
+
+  telemetry_guard.active = true;
 
   if (list_files) {
     if (session || batch || cache || micro_bench || opts.count_only || opts.files_only ||

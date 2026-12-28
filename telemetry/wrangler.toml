@@ -1,0 +1,15 @@
+name = "sup-telemetry"
+main = "worker.js"
+compatibility_date = "2025-01-01"
+
+# Create the D1 database once with:
+#   wrangler d1 create sup-telemetry
+# Then paste the returned database_id below and run:
+#   wrangler d1 execute sup-telemetry --remote --file=./schema.sql
+#   wrangler secret put STATS_TOKEN
+#   wrangler deploy
+
+[[d1_databases]]
+binding = "DB"
+database_name = "sup-telemetry"
+database_id = "REPLACE_WITH_D1_DATABASE_ID"

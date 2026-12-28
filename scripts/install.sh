@@ -121,6 +121,7 @@ main() {
 
   info "Installed${installed} into ${SUP_INSTALL_DIR}"
   info "Note: supd (HTTP search daemon) is distributed via Docker, Homebrew, or source build."
+  info "Telemetry is off by default. Optional: run 'sup telemetry on' to share anonymous daily version counts."
   if [ -e "${SUP_INSTALL_DIR}/sup-aot" ] || [ -e "${SUP_INSTALL_DIR}/sup-metal" ]; then
     info "Note: legacy 'sup-aot' / 'sup-metal' found in ${SUP_INSTALL_DIR}; in v0.3.0 AOT indexing is unified into 'sup' and 'sup-metal' moved to benchmarks/metal/ (you may remove old binaries)."
   fi

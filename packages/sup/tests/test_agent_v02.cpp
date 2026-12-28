@@ -5,6 +5,8 @@
 #include "splm/fast/path_filter.hpp"
 
 #include <algorithm>
+#include <arpa/inet.h>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
@@ -16,10 +18,15 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <mutex>
+#include <netinet/in.h>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -2197,6 +2204,306 @@ void test_v030_hardening_regressions(const fs::path& tmp_root,
   }
 }
 
+// ============================================================================
+// 8. Opt-in Privacy-First Telemetry (CLI + sup-mcp + Loopback HTTP Collector)
+// ============================================================================
+class LoopbackTelemetryServer {
+ public:
+  LoopbackTelemetryServer() {
+    listen_fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (listen_fd_ < 0) throw std::runtime_error("socket() failed");
+    int opt = 1;
+    ::setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    if (::bind(listen_fd_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+      ::close(listen_fd_);
+      throw std::runtime_error("bind() failed");
+    }
+    socklen_t len = sizeof(addr);
+    if (::getsockname(listen_fd_, reinterpret_cast<sockaddr*>(&addr), &len) != 0) {
+      ::close(listen_fd_);
+      throw std::runtime_error("getsockname() failed");
+    }
+    port_ = ntohs(addr.sin_port);
+    if (::listen(listen_fd_, 16) != 0) {
+      ::close(listen_fd_);
+      throw std::runtime_error("listen() failed");
+    }
+
+    worker_ = std::thread([this]() { serve_loop(); });
+  }
+
+  ~LoopbackTelemetryServer() {
+    stop_.store(true);
+    if (listen_fd_ >= 0) {
+      ::shutdown(listen_fd_, SHUT_RDWR);
+      ::close(listen_fd_);
+      listen_fd_ = -1;
+    }
+    if (worker_.joinable()) worker_.join();
+  }
+
+  std::string url() const {
+    return "http://127.0.0.1:" + std::to_string(port_) + "/v1/ping";
+  }
+
+  size_t count() {
+    std::lock_guard<std::mutex> lk(mu_);
+    return payloads_.size();
+  }
+
+  bool wait_for_count(size_t target, int timeout_ms = 2500) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (std::chrono::steady_clock::now() < deadline) {
+      if (count() >= target) return true;
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    return count() >= target;
+  }
+
+  std::vector<std::string> payloads() {
+    std::lock_guard<std::mutex> lk(mu_);
+    return payloads_;
+  }
+
+ private:
+  void serve_loop() {
+    while (!stop_.load()) {
+      sockaddr_in peer{};
+      socklen_t plen = sizeof(peer);
+      int cfd = ::accept(listen_fd_, reinterpret_cast<sockaddr*>(&peer), &plen);
+      if (cfd < 0) {
+        if (stop_.load()) break;
+        if (errno == EINTR) continue;
+        break;
+      }
+
+      timeval tv{};
+      tv.tv_sec = 1;
+      ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+      std::string req;
+      char buf[2048];
+      size_t header_end = std::string::npos;
+      size_t content_length = 0;
+      for (;;) {
+        ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
+        if (n <= 0) break;
+        req.append(buf, static_cast<size_t>(n));
+        if (header_end == std::string::npos) {
+          header_end = req.find("\r\n\r\n");
+          if (header_end != std::string::npos) {
+            std::string hdrs = req.substr(0, header_end);
+            for (char& c : hdrs) {
+              if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+            }
+            const size_t cl = hdrs.find("content-length:");
+            if (cl != std::string::npos) {
+              content_length = static_cast<size_t>(std::strtoull(hdrs.c_str() + cl + 15, nullptr, 10));
+            }
+          }
+        }
+        if (header_end != std::string::npos && req.size() >= header_end + 4 + content_length) {
+          break;
+        }
+      }
+
+      if (header_end != std::string::npos) {
+        std::string body = req.substr(header_end + 4, content_length);
+        std::lock_guard<std::mutex> lk(mu_);
+        payloads_.push_back(std::move(body));
+      }
+
+      static constexpr const char kResp[] =
+          "HTTP/1.1 202 Accepted\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}";
+      (void)::send(cfd, kResp, sizeof(kResp) - 1, 0);
+      ::close(cfd);
+    }
+  }
+
+  int listen_fd_ = -1;
+  uint16_t port_ = 0;
+  std::atomic<bool> stop_{false};
+  std::mutex mu_;
+  std::vector<std::string> payloads_;
+  std::thread worker_;
+};
+
+void test_opt_in_telemetry(const fs::path& tmp_root,
+                           const std::string& sup_bin,
+                           const std::string& sup_mcp_bin) {
+  fs::path tdir = tmp_root / "telemetry_cfg";
+  fs::path repo = tmp_root / "telemetry_repo";
+  fs::create_directories(repo / ".git");
+  write_text(repo / "secret_project_file.cpp", "const char* secret_query_token = \"ok\";\n");
+
+  LoopbackTelemetryServer srv;
+  const std::vector<std::pair<std::string, std::string>> base_env = {
+      {"SUP_TELEMETRY_DIR", tdir.string()},
+      {"SUP_TELEMETRY_ENDPOINT", srv.url()},
+      {"DO_NOT_TRACK", ""},
+      {"CI", ""},
+      {"SUP_TELEMETRY", ""},
+  };
+
+  // 8a. Default off: zero config files created and zero network pings sent
+  {
+    auto st = run_proc(sup_bin, {"telemetry", "status"}, "", "", base_env);
+    CHECK_MSG(st.exit_code == 0, "sup telemetry status failed: " + st.stderr_str);
+    CHECK(st.stdout_str.find("telemetry: off (default (opt-in))") != std::string::npos);
+    CHECK(!fs::exists(tdir / "telemetry.json"));
+
+    auto s = run_proc(sup_bin, {"-c", "secret_query_token", repo.string()}, "", "", base_env);
+    CHECK(s.exit_code == 0);
+    CHECK(s.stdout_str == "1\n");
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    CHECK_MSG(srv.count() == 0, "default-off telemetry sent unexpected ping!");
+    CHECK_MSG(!fs::exists(tdir / "telemetry.json"), "default-off search created telemetry.json!");
+  }
+
+  // 8b. Opt-in via `sup telemetry on` -> creates 0600 config with UUIDv4, sends 1 anonymous ping,
+  //     and throttles subsequent runs within 24h.
+  std::string install_id;
+  {
+    auto on_res = run_proc(sup_bin, {"telemetry", "on"}, "", "", base_env);
+    CHECK_MSG(on_res.exit_code == 0, "sup telemetry on failed: " + on_res.stderr_str);
+    CHECK(fs::exists(tdir / "telemetry.json"));
+
+    struct stat st_cfg {};
+    CHECK(::stat((tdir / "telemetry.json").c_str(), &st_cfg) == 0);
+    CHECK_MSG((st_cfg.st_mode & 0777) == 0600, "telemetry.json should be mode 0600");
+
+    std::ifstream ifs(tdir / "telemetry.json");
+    std::string cfg_raw((std::istreambuf_iterator<char>(ifs)), {});
+    auto cfg = splm::json::parse(cfg_raw);
+    CHECK(cfg.has_value() && cfg->is_object());
+    CHECK(cfg->get("enabled")->as_bool() == true);
+    install_id = cfg->get("install_id")->as_string();
+    CHECK(install_id.size() == 36);
+
+    auto s1 = run_proc(sup_bin, {"-c", "secret_query_token", repo.string()}, "", "", base_env);
+    CHECK(s1.exit_code == 0);
+    CHECK_MSG(srv.wait_for_count(1), "expected 1 telemetry ping after opting in");
+
+    auto payloads = srv.payloads();
+    CHECK(payloads.size() == 1);
+    const std::string& body = payloads[0];
+    // Privacy invariant: never leak query text or file/repo paths
+    CHECK(body.find("secret_query_token") == std::string::npos);
+    CHECK(body.find("secret_project_file") == std::string::npos);
+    CHECK(body.find("telemetry_repo") == std::string::npos);
+
+    auto p = splm::json::parse(body);
+    CHECK(p.has_value() && p->is_object());
+    CHECK(p->get("schema")->as_int() == 1);
+    CHECK(p->get("install_id")->as_string() == install_id);
+    CHECK(p->get("source")->as_string() == "cli");
+    CHECK(!p->get("version")->as_string().empty());
+    CHECK(!p->get("os")->as_string().empty());
+    CHECK(!p->get("arch")->as_string().empty());
+
+    // Second immediate run must be throttled (24h window) -> still exactly 1 ping!
+    auto s2 = run_proc(sup_bin, {"-c", "secret_query_token", repo.string()}, "", "", base_env);
+    CHECK(s2.exit_code == 0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    CHECK_MSG(srv.count() == 1, "expected 24h throttle to prevent duplicate ping");
+  }
+
+  // 8c. DO_NOT_TRACK=1 and CI=true override opted-in config
+  {
+    // Reset last_ping_epoch to 0 while keeping enabled=true
+    write_text(tdir / "telemetry.json",
+               "{\"enabled\":true,\"install_id\":\"" + install_id +
+               "\",\"last_ping_epoch\":0,\"pending_mcp_calls\":{\"sup_search\":0,\"sup_search_batch\":0,\"sup_files\":0,\"sup_index_status\":0}}\n");
+
+    auto dnt_env = base_env;
+    dnt_env[2] = {"DO_NOT_TRACK", "1"};
+    auto dnt_st = run_proc(sup_bin, {"telemetry", "status"}, "", "", dnt_env);
+    CHECK(dnt_st.stdout_str.find("telemetry: off (disabled by DO_NOT_TRACK)") != std::string::npos);
+    auto dnt_s = run_proc(sup_bin, {"-c", "secret_query_token", repo.string()}, "", "", dnt_env);
+    CHECK(dnt_s.exit_code == 0);
+
+    auto ci_env = base_env;
+    ci_env[3] = {"CI", "true"};
+    auto ci_s = run_proc(sup_bin, {"-c", "secret_query_token", repo.string()}, "", "", ci_env);
+    CHECK(ci_s.exit_code == 0);
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    CHECK_MSG(srv.count() == 1, "DO_NOT_TRACK=1 or CI=true leaked a telemetry ping!");
+  }
+
+  // 8d. sup-mcp accumulates daily per-tool counts while throttled, then ships totals on next daily ping
+  {
+    const int64_t recent_epoch = std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    write_text(tdir / "telemetry.json",
+               "{\"enabled\":true,\"install_id\":\"" + install_id +
+               "\",\"last_ping_epoch\":" + std::to_string(recent_epoch) +
+               ",\"pending_mcp_calls\":{\"sup_search\":0,\"sup_search_batch\":0,\"sup_files\":0,\"sup_index_status\":0}}\n");
+
+    // Session 1 (throttled): run 1 sup_search, 1 sup_files, 1 sup_index_status -> flushed locally on EOF
+    const std::string mcp_stdin_1 =
+        R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"t","version":"1"}}})" "\n"
+        R"({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"sup_search","arguments":{"pattern":"secret_query_token"}}})" "\n"
+        R"({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"sup_files","arguments":{}}})" "\n"
+        R"({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"sup_index_status","arguments":{}}})" "\n";
+    auto m1 = run_proc(sup_mcp_bin, {repo.string()}, mcp_stdin_1, "", base_env);
+    CHECK_MSG(m1.exit_code == 0, "sup-mcp telemetry session 1 failed: " + m1.stderr_str);
+    CHECK(srv.count() == 1);
+
+    std::ifstream ifs1(tdir / "telemetry.json");
+    std::string raw1((std::istreambuf_iterator<char>(ifs1)), {});
+    auto st1 = splm::json::parse(raw1);
+    CHECK(st1.has_value());
+    const auto* mc1 = st1->get("pending_mcp_calls");
+    CHECK(mc1 != nullptr && mc1->is_object());
+    CHECK(mc1->get("sup_search")->as_int() == 1);
+    CHECK(mc1->get("sup_search_batch")->as_int() == 0);
+    CHECK(mc1->get("sup_files")->as_int() == 1);
+    CHECK(mc1->get("sup_index_status")->as_int() == 1);
+    CHECK(raw1.find("secret_query_token") == std::string::npos);
+
+    // Session 2 (past 24h): reset last_ping_epoch to 0, run 1 sup_search_batch -> ships accumulated totals!
+    write_text(tdir / "telemetry.json",
+               "{\"enabled\":true,\"install_id\":\"" + install_id +
+               "\",\"last_ping_epoch\":0,\"pending_mcp_calls\":{\"sup_search\":1,\"sup_search_batch\":0,\"sup_files\":1,\"sup_index_status\":1}}\n");
+    const std::string mcp_stdin_2 =
+        R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"t","version":"1"}}})" "\n"
+        R"({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"sup_search_batch","arguments":{"queries":[{"pattern":"secret_query_token"}]}}})" "\n";
+    auto m2 = run_proc(sup_mcp_bin, {repo.string()}, mcp_stdin_2, "", base_env);
+    CHECK_MSG(m2.exit_code == 0, "sup-mcp telemetry session 2 failed: " + m2.stderr_str);
+    CHECK_MSG(srv.wait_for_count(2), "expected sup-mcp daily ping with accumulated tool counts");
+
+    auto payloads = srv.payloads();
+    CHECK(payloads.size() == 2);
+    CHECK(payloads[1].find("secret_query_token") == std::string::npos);
+    auto p2 = splm::json::parse(payloads[1]);
+    CHECK(p2.has_value() && p2->is_object());
+    CHECK(p2->get("source")->as_string() == "mcp");
+    const auto* mc2 = p2->get("mcp_calls");
+    CHECK(mc2 != nullptr && mc2->is_object());
+    CHECK(mc2->get("sup_search")->as_int() == 1);
+    CHECK(mc2->get("sup_files")->as_int() == 1);
+    CHECK(mc2->get("sup_index_status")->as_int() == 1);
+  }
+
+  // 8e. `sup telemetry off` and `sup telemetry reset`
+  {
+    auto off_res = run_proc(sup_bin, {"telemetry", "off"}, "", "", base_env);
+    CHECK(off_res.exit_code == 0);
+    auto st_off = run_proc(sup_bin, {"telemetry", "status"}, "", "", base_env);
+    CHECK(st_off.stdout_str.find("telemetry: off (default (opt-in))") != std::string::npos);
+
+    auto rst_res = run_proc(sup_bin, {"telemetry", "reset"}, "", "", base_env);
+    CHECK(rst_res.exit_code == 0);
+    CHECK(!fs::exists(tdir / "telemetry.json"));
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2218,6 +2525,7 @@ int main(int argc, char** argv) {
     test_v021_upgrades(tmp_root, argv[1], argv[2]);
     test_v030_overlay_and_grouped_json(tmp_root, argv[2]);
     test_v030_hardening_regressions(tmp_root, argv[1], argv[2]);
+    test_opt_in_telemetry(tmp_root, argv[1], argv[2]);
   } catch (const std::exception& e) {
     ++g_failures;
     std::fprintf(stderr, "UNCAUGHT EXCEPTION: %s\n", e.what());

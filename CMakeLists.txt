@@ -1,8 +1,9 @@
 cmake_minimum_required(VERSION 3.22)
-project(Superior VERSION 0.3.0 LANGUAGES C CXX)
+project(Superior VERSION 0.3.1 LANGUAGES C CXX)
 
 option(SUP_BUILD_BENCHMARKS "Build optional benchmark binaries (sup-metal on macOS)" OFF)
 option(SUP_BUILD_DAEMON "Build supd multi-version layered HTTP daemon and tests" ON)
+set(SUP_TELEMETRY_ENDPOINT "" CACHE STRING "Optional HTTPS endpoint for opt-in anonymous daily telemetry pings")
 
 if(APPLE AND SUP_BUILD_BENCHMARKS)
   enable_language(OBJCXX)
@@ -40,11 +41,13 @@ add_executable(sup
   "${SUP_ROOT}/src/fast/fast_kernels.cpp"
   "${SUP_ROOT}/src/fast/grep_index.cpp"
   "${SUP_ROOT}/src/fast/path_filter.cpp"
+  "${SUP_ROOT}/src/fast/telemetry.cpp"
 )
 target_include_directories(sup PRIVATE "${SUP_ROOT}/include")
 target_compile_definitions(sup PRIVATE
   SPLM_GREP_V2_AOT_ONLY=1
   SUP_VERSION="${PROJECT_VERSION}"
+  SUP_TELEMETRY_ENDPOINT="${SUP_TELEMETRY_ENDPOINT}"
 )
 target_compile_options(sup PRIVATE -O3 -Wall -Wextra -Wno-unused-parameter)
 target_link_libraries(sup PRIVATE Threads::Threads)
@@ -63,11 +66,13 @@ add_executable(sup-mcp
   "${SUP_ROOT}/src/fast/fast_kernels.cpp"
   "${SUP_ROOT}/src/fast/grep_index.cpp"
   "${SUP_ROOT}/src/fast/path_filter.cpp"
+  "${SUP_ROOT}/src/fast/telemetry.cpp"
 )
 target_include_directories(sup-mcp PRIVATE "${SUP_ROOT}/include")
 target_compile_definitions(sup-mcp PRIVATE
   SPLM_GREP_V2_AOT_ONLY=1
   SUP_VERSION="${PROJECT_VERSION}"
+  SUP_TELEMETRY_ENDPOINT="${SUP_TELEMETRY_ENDPOINT}"
 )
 target_compile_options(sup-mcp PRIVATE -O3 -Wall -Wextra -Wno-unused-parameter)
 target_link_libraries(sup-mcp PRIVATE Threads::Threads)
