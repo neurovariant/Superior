@@ -1,5 +1,5 @@
-// sup_agent_tests: Zero-dependency C++23 unit & end-to-end test suite for Superior v0.2.0.
-// Tests: path_filter (.gitignore + GlobFilter), mini_json, CLI flags (sup & sup-aot), and sup-mcp stdio JSON-RPC.
+// sup_agent_tests: Zero-dependency C++23 unit & end-to-end test suite for Superior v0.3.0.
+// Tests: path_filter (ignore stack + GlobFilter), mini_json, unified sup CLI (NEON + AOT), and multi-workspace sup-mcp stdio JSON-RPC + incremental dirty-file overlay + grouped-by-file JSON.
 
 #include "splm/fast/mini_json.hpp"
 #include "splm/fast/path_filter.hpp"
@@ -53,10 +53,37 @@ struct ProcResult {
   std::string stderr_str;
 };
 
+struct ScopedEnvVar {
+  std::string name;
+  bool had_old = false;
+  std::string old_val;
+
+  ScopedEnvVar(std::string key, const char* new_val) : name(std::move(key)) {
+    if (const char* cur = std::getenv(name.c_str())) {
+      had_old = true;
+      old_val = cur;
+    }
+    if (new_val) {
+      ::setenv(name.c_str(), new_val, 1);
+    } else {
+      ::unsetenv(name.c_str());
+    }
+  }
+
+  ~ScopedEnvVar() {
+    if (had_old) {
+      ::setenv(name.c_str(), old_val.c_str(), 1);
+    } else {
+      ::unsetenv(name.c_str());
+    }
+  }
+};
+
 ProcResult run_proc(const std::string& exe,
                     const std::vector<std::string>& args,
                     const std::string& stdin_data = "",
-                    const std::string& cwd = "") {
+                    const std::string& cwd = "",
+                    const std::vector<std::pair<std::string, std::string>>& env_overrides = {}) {
   int in_pipe[2]{-1, -1};
   int out_pipe[2]{-1, -1};
   int err_pipe[2]{-1, -1};
@@ -75,6 +102,13 @@ ProcResult run_proc(const std::string& exe,
     ::close(err_pipe[0]); ::close(err_pipe[1]);
     if (!cwd.empty()) {
       if (::chdir(cwd.c_str()) != 0) _exit(126);
+    }
+    for (const auto& kv : env_overrides) {
+      if (kv.second.empty()) {
+        ::unsetenv(kv.first.c_str());
+      } else {
+        ::setenv(kv.first.c_str(), kv.second.c_str(), 1);
+      }
     }
     std::vector<char*> argv;
     argv.reserve(args.size() + 2);
@@ -372,7 +406,9 @@ struct LiveMcpClient {
   pid_t pid = -1;
   std::string read_buf;
 
-  LiveMcpClient(const std::string& exe, const std::string& ws_root) {
+  LiveMcpClient(const std::string& exe,
+                const std::vector<std::string>& args,
+                const std::vector<std::pair<std::string, std::string>>& env_overrides = {}) {
     int in_p[2]{-1, -1};
     int out_p[2]{-1, -1};
     if (::pipe(in_p) != 0 || ::pipe(out_p) != 0) throw std::runtime_error("pipe failed");
@@ -383,12 +419,19 @@ struct LiveMcpClient {
       ::dup2(out_p[1], STDOUT_FILENO);
       ::close(in_p[0]); ::close(in_p[1]);
       ::close(out_p[0]); ::close(out_p[1]);
-      char* argv[] = {
-          const_cast<char*>(exe.c_str()),
-          const_cast<char*>(ws_root.c_str()),
-          nullptr
-      };
-      ::execv(exe.c_str(), argv);
+      for (const auto& kv : env_overrides) {
+        if (kv.second.empty()) {
+          ::unsetenv(kv.first.c_str());
+        } else {
+          ::setenv(kv.first.c_str(), kv.second.c_str(), 1);
+        }
+      }
+      std::vector<char*> argv;
+      argv.reserve(args.size() + 2);
+      argv.push_back(const_cast<char*>(exe.c_str()));
+      for (const auto& a : args) argv.push_back(const_cast<char*>(a.c_str()));
+      argv.push_back(nullptr);
+      ::execv(exe.c_str(), argv.data());
       _exit(127);
     }
     ::close(in_p[0]);
@@ -397,13 +440,21 @@ struct LiveMcpClient {
     out_fd = out_p[0];
   }
 
-  ~LiveMcpClient() {
-    if (in_fd >= 0) ::close(in_fd);
-    if (out_fd >= 0) ::close(out_fd);
+  LiveMcpClient(const std::string& exe, const std::string& ws_root)
+      : LiveMcpClient(exe, std::vector<std::string>{ws_root}) {}
+
+  void close_and_wait() {
+    if (in_fd >= 0) { ::close(in_fd); in_fd = -1; }
+    if (out_fd >= 0) { ::close(out_fd); out_fd = -1; }
     if (pid > 0) {
       int st = 0;
       while (::waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+      pid = -1;
     }
+  }
+
+  ~LiveMcpClient() {
+    close_and_wait();
   }
 
   splm::json::Value send_recv(const std::string& req_line) {
@@ -437,11 +488,10 @@ struct LiveMcpClient {
 };
 
 // ============================================================================
-// 3. E2E Tests: sup CLI, sup-aot CLI, and sup-mcp stdio JSON-RPC 2.0
+// 3. E2E Tests: unified sup CLI and sup-mcp stdio JSON-RPC 2.0
 // ============================================================================
 void test_cli_and_mcp_e2e(const fs::path& tmp_root,
                           const std::string& sup_bin,
-                          const std::string& sup_aot_bin,
                           const std::string& sup_mcp_bin) {
   fs::path ws = tmp_root / "ws";
   fs::create_directories(ws / ".git");
@@ -486,10 +536,20 @@ void test_cli_and_mcp_e2e(const fs::path& tmp_root,
     CHECK(r_noign.exit_code == 0);
     CHECK_MSG(r_noign.stdout_str == "11\n", "got: " + r_noign.stdout_str);
 
-    // sup-aot streaming also respects .gitignore
-    auto ra = run_proc(sup_aot_bin, {"-c", "needle", ws.string()});
+    // Unified sup --explain streaming also respects .gitignore (exercises v2 streaming path)
+    auto ra = run_proc(sup_bin, {"-c", "--explain", "needle", ws.string()});
     CHECK(ra.exit_code == 0);
-    CHECK_MSG(ra.stdout_str == "9\n", "sup-aot got: " + ra.stdout_str);
+    CHECK_MSG(ra.stdout_str == "9\n", "sup --explain got: " + ra.stdout_str);
+    CHECK(ra.stderr_str.find("[sup] scan=") != std::string::npos);
+
+    // Top-level sup --help is clean & hides internal benchmark flags
+    auto rh = run_proc(sup_bin, {"--help"});
+    CHECK(rh.exit_code == 0);
+    CHECK(rh.stderr_str.find("--micro-bench") == std::string::npos);
+    CHECK(rh.stderr_str.find("--session") == std::string::npos);
+    CHECK(rh.stderr_str.find("--policy-weights") == std::string::npos);
+    CHECK(rh.stderr_str.find("sup aot") == std::string::npos);
+    CHECK(rh.stderr_str.find("sup gpu") == std::string::npos);
   }
 
   // 3b. Multi-path search & missing path -> exit 2
@@ -501,10 +561,6 @@ void test_cli_and_mcp_e2e(const fs::path& tmp_root,
     auto r_miss = run_proc(sup_bin, {"needle", (ws / "src").string(), (ws / "does_not_exist").string()});
     CHECK(r_miss.exit_code == 2);
     CHECK(r_miss.stderr_str.find("No such file or directory") != std::string::npos);
-
-    auto ra_multi = run_proc(sup_aot_bin, {"-c", "needle", (ws / "src").string(), (ws / "docs").string()});
-    CHECK(ra_multi.exit_code == 0);
-    CHECK_MSG(ra_multi.stdout_str == "8\n", "sup-aot multi-path got: " + ra_multi.stdout_str);
   }
 
   // 3c. -g / --glob filtering (CLI + --files + indexed)
@@ -598,10 +654,11 @@ void test_cli_and_mcp_e2e(const fs::path& tmp_root,
     }
   }
 
-  // 3h. Index respects .gitignore by default + -g on indexed search
+  // 3h. Unified `sup index` builds SPLMIDX2 --snapshot by default & `sup -I` uses AOT engine
   {
     fs::path idx = tmp_root / "ws.idx";
-    auto ri = run_proc(sup_bin, {"index", "--snapshot", ws.string(), idx.string()});
+    // Default snapshot without passing --snapshot
+    auto ri = run_proc(sup_bin, {"index", ws.string(), idx.string()});
     CHECK_MSG(ri.exit_code == 0, ri.stderr_str);
     auto rs = run_proc(sup_bin, {"-c", "-I", idx.string(), "needle"});
     CHECK(rs.exit_code == 0);
@@ -610,6 +667,19 @@ void test_cli_and_mcp_e2e(const fs::path& tmp_root,
     auto rsg = run_proc(sup_bin, {"-c", "-I", idx.string(), "-g", "*.hpp", "needle"});
     CHECK(rsg.exit_code == 0);
     CHECK_MSG(rsg.stdout_str == "3\n", "indexed -g *.hpp got: " + rsg.stdout_str);
+
+    auto rse = run_proc(sup_bin, {"-c", "-w", "--explain", "-I", idx.string(), "needle"});
+    CHECK(rse.exit_code == 0);
+    CHECK_MSG(rse.stdout_str == "8\n", "indexed -w --explain got: " + rse.stdout_str);
+    CHECK(rse.stderr_str.find("[sup] scan=") != std::string::npos);
+
+    // Also verify --no-snapshot option
+    fs::path idx_nosnap = tmp_root / "ws_nosnap.idx";
+    auto ri_ns = run_proc(sup_bin, {"index", "--no-snapshot", ws.string(), idx_nosnap.string()});
+    CHECK_MSG(ri_ns.exit_code == 0, ri_ns.stderr_str);
+    auto rs_ns = run_proc(sup_bin, {"-c", "-I", idx_nosnap.string(), "needle"});
+    CHECK(rs_ns.exit_code == 0);
+    CHECK_MSG(rs_ns.stdout_str == "9\n", "indexed --no-snapshot got: " + rs_ns.stdout_str);
   }
 
   // 3i. `sup mcp --version` dispatch
@@ -683,18 +753,29 @@ void test_cli_and_mcp_e2e(const fs::path& tmp_root,
       CHECK(st.get("snapshot_path") == nullptr);  // P0-1: no internal path leak
       CHECK(st.get("stale") != nullptr && st.get("stale")->is_bool() && !st.get("stale")->as_bool());
       CHECK(st.get("index_age_ms") != nullptr && st.get("index_age_ms")->is_int());
+      CHECK(st.get("rebuild_count") != nullptr && st.get("rebuild_count")->as_int() == 1);
+      CHECK(st.get("overlay_dirty_files") != nullptr && st.get("overlay_dirty_files")->as_int() == 0);
+      CHECK(st.get("overlay_created_files") != nullptr && st.get("overlay_created_files")->as_int() == 0);
+      CHECK(st.get("overlay_deleted_files") != nullptr && st.get("overlay_deleted_files")->as_int() == 0);
 
-      // id=5 sup_search (warm indexed, word=true, context_lines=1)
+      // id=5 sup_search (warm indexed, word=true, context_lines=1) -> grouped-by-file JSON!
       auto s1 = parse_tool_payload(resps[4]);
       CHECK(s1.get("mode_used")->as_string() == "indexed");
       CHECK(s1.get("total_matches")->as_int() == 8);
       CHECK(s1.get("total_files")->as_int() == 4);
-      CHECK(s1.get("matches")->as_array().size() == 8);
+      CHECK(s1.get("returned_matches")->as_int() == 8);
+      CHECK(s1.get("matches") == nullptr);  // v0.3.0: grouped under files[]
+      CHECK(s1.get("files") != nullptr && s1.get("files")->is_array());
+      CHECK(s1.get("files")->as_array().size() == 4);
       CHECK(s1.get("hint") == nullptr);  // P1-4: hint ONLY when truncated
-      // Verify paths are relative (no leading '/')
-      const std::string& m0path = s1.get("matches")->as_array()[0].get("path")->as_string();
-      CHECK(!m0path.empty() && m0path[0] != '/');
-      CHECK(s1.get("matches")->as_array()[0].get("before") != nullptr);
+      // Verify paths are relative (no leading '/') and grouped matches carry context
+      const auto& f0 = s1.get("files")->as_array()[0];
+      const std::string& f0path = f0.get("path")->as_string();
+      CHECK(!f0path.empty() && f0path[0] != '/');
+      CHECK(f0.get("count")->as_int() >= 1);
+      CHECK(f0.get("matches")->as_array().size() >= 1);
+      CHECK(f0.get("matches")->as_array()[0].get("before") != nullptr);
+      CHECK(f0.get("matches")->as_array()[0].get("after") != nullptr);
 
       // id=6 sup_search (include_ignored=true -> live mode, 11 matches)
       auto s2 = parse_tool_payload(resps[5]);
@@ -745,27 +826,27 @@ void test_cli_and_mcp_e2e(const fs::path& tmp_root,
     const size_t mpf_lines = static_cast<size_t>(std::count(r_mpf.stdout_str.begin(), r_mpf.stdout_str.end(), '\n'));
     CHECK_MSG(mpf_lines == 1, "--max-per-file 1 lines=" + std::to_string(mpf_lines));
 
-    auto ra_iw = run_proc(sup_aot_bin, {"-iwc", "-n", "NEEDLE", ws.string()});
+    // Also test bundled flags & --max-per-file=1 on indexed AOT path
+    fs::path idx2 = tmp_root / "ws_flags.idx";
+    CHECK(run_proc(sup_bin, {"index", ws.string(), idx2.string()}).exit_code == 0);
+    auto ra_iw = run_proc(sup_bin, {"-iwc", "-n", "-I", idx2.string(), "NEEDLE"});
     CHECK(ra_iw.exit_code == 0);
-    CHECK_MSG(ra_iw.stdout_str == "8\n", "sup-aot -iwc got: " + ra_iw.stdout_str);
+    CHECK_MSG(ra_iw.stdout_str == "8\n", "sup -I -iwc got: " + ra_iw.stdout_str);
 
-    auto ra_mpf = run_proc(sup_aot_bin, {"--max-per-file=1", "needle", (ws / "src" / "alpha.cpp").string()});
+    auto ra_mpf = run_proc(sup_bin, {"--max-per-file=1", "-I", idx2.string(), "-g", "*.cpp", "needle"});
     CHECK(ra_mpf.exit_code == 0);
     const size_t ampf_lines = static_cast<size_t>(std::count(ra_mpf.stdout_str.begin(), ra_mpf.stdout_str.end(), '\n'));
-    CHECK_MSG(ampf_lines == 1, "sup-aot --max-per-file=1 lines=" + std::to_string(ampf_lines));
+    CHECK_MSG(ampf_lines == 1, "sup -I --max-per-file=1 lines=" + std::to_string(ampf_lines));
 
     // Unknown flags -> exit 2
     CHECK(run_proc(sup_bin, {"--no-such-flag", "needle", ws.string()}).exit_code == 2);
     CHECK(run_proc(sup_bin, {"-Z", "needle", ws.string()}).exit_code == 2);
-    CHECK(run_proc(sup_aot_bin, {"--no-such-flag", "needle", ws.string()}).exit_code == 2);
-    CHECK(run_proc(sup_aot_bin, {"-Z", "needle", ws.string()}).exit_code == 2);
 
     // Missing option value -> exit 2
     CHECK(run_proc(sup_bin, {"-g"}).exit_code == 2);
     CHECK(run_proc(sup_bin, {"-C"}).exit_code == 2);
     CHECK(run_proc(sup_bin, {"--max-matches"}).exit_code == 2);
-    CHECK(run_proc(sup_aot_bin, {"-g"}).exit_code == 2);
-    CHECK(run_proc(sup_aot_bin, {"--max-per-file"}).exit_code == 2);
+    CHECK(run_proc(sup_bin, {"--max-per-file"}).exit_code == 2);
   }
 
   // 4b. P1-6: -w with -P (PCRE lookbehind works without consuming non-word char)
@@ -776,9 +857,9 @@ void test_cli_and_mcp_e2e(const fs::path& tmp_root,
     CHECK_MSG(r.exit_code == 0, r.stderr_str);
     CHECK_MSG(r.stdout_str == "1\n", "sup -w -P lookbehind got: " + r.stdout_str);
 
-    auto ra = run_proc(sup_aot_bin, {"-c", "-w", "-P", "(?<=foo )bar", pcre_file.string()});
+    auto ra = run_proc(sup_bin, {"-c", "-w", "-P", "--explain", "(?<=foo )bar", pcre_file.string()});
     CHECK_MSG(ra.exit_code == 0, ra.stderr_str);
-    CHECK_MSG(ra.stdout_str == "1\n", "sup-aot -w -P lookbehind got: " + ra.stdout_str);
+    CHECK_MSG(ra.stdout_str == "1\n", "sup v2 -w -P lookbehind got: " + ra.stdout_str);
   }
 
   // 4c. P1-5 E2E: `-g '!*.d'` must NOT prune `conf.d/`
@@ -802,9 +883,9 @@ void test_cli_and_mcp_e2e(const fs::path& tmp_root,
     CHECK(r.exit_code == 0);
     CHECK_MSG(r.stdout_str == "3\n", "sup overlap got: " + r.stdout_str);
 
-    auto ra = run_proc(sup_aot_bin, {"-c", "ovtok", (ov / "src").string(), (ov / "src" / "sub").string()});
+    auto ra = run_proc(sup_bin, {"-c", "--explain", "ovtok", (ov / "src").string(), (ov / "src" / "sub").string()});
     CHECK(ra.exit_code == 0);
-    CHECK_MSG(ra.stdout_str == "3\n", "sup-aot overlap got: " + ra.stdout_str);
+    CHECK_MSG(ra.stdout_str == "3\n", "sup v2 overlap got: " + ra.stdout_str);
 
     std::string rpc_ov;
     rpc_ov += R"({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"sup_search","arguments":{"pattern":"ovtok","paths":["src","src/sub"],"mode":"indexed"}}})" "\n";
@@ -916,7 +997,7 @@ void test_cli_and_mcp_e2e(const fs::path& tmp_root,
       // 7: mode=indexed + include_ignored=true rejected as tool error
       CHECK(resps[6].get("result")->get("isError")->as_bool() == true);
 
-      // 8 & 9: deterministic pagination
+      // 8 & 9: deterministic pagination across grouped files[]
       auto p1 = *splm::json::parse(resps[7].get("result")->get("content")->as_array()[0].get("text")->as_string());
       auto p2 = *splm::json::parse(resps[8].get("result")->get("content")->as_array()[0].get("text")->as_string());
       CHECK(p1.get("returned_matches")->as_int() == 2);
@@ -925,13 +1006,26 @@ void test_cli_and_mcp_e2e(const fs::path& tmp_root,
       CHECK(p1.get("hint") != nullptr && !p1.get("hint")->as_string().empty());
       CHECK(p1.get("truncated_by")->as_array().size() >= 2);  // max_results + max_per_file
       CHECK(p2.get("returned_matches")->as_int() == 2);
-      // Page 1 and Page 2 must be strictly ordered and non-overlapping
-      const std::string& p1_last_path = p1.get("matches")->as_array()[1].get("path")->as_string();
-      const std::string& p2_first_path = p2.get("matches")->as_array()[0].get("path")->as_string();
-      CHECK(p1_last_path <= p2_first_path);
-      if (p1_last_path == p2_first_path) {
-        CHECK(p1.get("matches")->as_array()[1].get("line")->as_int() <
-              p2.get("matches")->as_array()[0].get("line")->as_int());
+
+      auto flatten_grouped = [](const splm::json::Value& page) {
+        std::vector<std::pair<std::string, int64_t>> out;
+        for (const auto& fobj : page.get("files")->as_array()) {
+          const std::string& fpath = fobj.get("path")->as_string();
+          for (const auto& m : fobj.get("matches")->as_array()) {
+            out.emplace_back(fpath, m.get("line")->as_int());
+          }
+        }
+        return out;
+      };
+      auto flat1 = flatten_grouped(p1);
+      auto flat2 = flatten_grouped(p2);
+      CHECK(flat1.size() == 2);
+      CHECK(flat2.size() == 2);
+      if (flat1.size() == 2 && flat2.size() == 2) {
+        CHECK(flat1.back().first <= flat2.front().first);
+        if (flat1.back().first == flat2.front().first) {
+          CHECK(flat1.back().second < flat2.front().second);
+        }
       }
 
       // 10: partial batch resilience
@@ -946,11 +1040,1168 @@ void test_cli_and_mcp_e2e(const fs::path& tmp_root,
   }
 }
 
+// ============================================================================
+// 5. v0.2.1 Upgrades: Unified Ignore Stack + Multi-Workspace sup-mcp E2E
+// ============================================================================
+void test_v021_upgrades(const fs::path& tmp_root,
+                        const std::string& sup_bin,
+                        const std::string& sup_mcp_bin) {
+  using namespace splm::fast;
+
+  // 5a. Global gitignore via XDG_CONFIG_HOME/git/ignore inside .git (and NOT outside .git),
+  //     plus core.excludesFile with ~/ expansion via $HOME/.gitconfig!
+  {
+    fs::path fake_home = tmp_root / "v021_home";
+    fs::path fake_xdg = tmp_root / "v021_xdg";
+    fs::create_directories(fake_home);
+    write_text(fake_xdg / "git" / "ignore", "*.globalign\n/anchored_global.txt\n");
+
+    fs::path git_repo = tmp_root / "v021_git_repo";
+    fs::create_directories(git_repo / ".git");
+    write_text(git_repo / "drop.globalign", "tok_g\n");
+    write_text(git_repo / "anchored_global.txt", "tok_g\n");
+    write_text(git_repo / "sub" / "anchored_global.txt", "tok_g\n");
+    write_text(git_repo / "keep.cpp", "tok_g\n");
+
+    fs::path non_git = tmp_root / "v021_non_git";
+    fs::create_directories(non_git);
+    write_text(non_git / "keep.globalign", "tok_g\n");
+
+    {
+      ScopedEnvVar env_home("HOME", fake_home.c_str());
+      ScopedEnvVar env_xdg("XDG_CONFIG_HOME", fake_xdg.c_str());
+
+      std::string repo_canon;
+      std::vector<std::string> loaded;
+      auto gi = load_root_gitignore(git_repo.string(), &repo_canon, &loaded);
+      CHECK(gi != nullptr);
+      if (gi) {
+        CHECK(gi->is_ignored(repo_canon, "drop.globalign", false));
+        CHECK(gi->is_ignored(repo_canon, "anchored_global.txt", false));
+        CHECK(!gi->is_ignored(repo_canon + "/sub", "anchored_global.txt", false));
+        CHECK(!gi->is_ignored(repo_canon, "keep.cpp", false));
+      }
+      CHECK(std::find(loaded.begin(), loaded.end(),
+                      (fake_xdg / "git" / "ignore").string()) != loaded.end());
+
+      // Outside `.git`, global gitignore MUST NOT be applied!
+      std::string ng_canon;
+      std::vector<std::string> ng_loaded;
+      auto ng_gi = load_root_gitignore(non_git.string(), &ng_canon, &ng_loaded);
+      CHECK(ng_gi == nullptr || !ng_gi->is_ignored(ng_canon, "keep.globalign", false));
+      CHECK(ng_loaded.empty());
+
+      // Now configure core.excludesFile = ~/custom_global_ignore in $HOME/.gitconfig
+      write_text(fake_home / "custom_global_ignore", "*.customglob\n");
+      write_text(fake_home / ".gitconfig",
+                 "[user]\n"
+                 "  name = Test\n"
+                 "[core]\n"
+                 "  excludesFile = ~/custom_global_ignore  # inline comment\n");
+      std::vector<std::string> loaded2;
+      auto gi2 = load_root_gitignore(git_repo.string(), &repo_canon, &loaded2);
+      CHECK(gi2 != nullptr);
+      if (gi2) {
+        CHECK(gi2->is_ignored(repo_canon, "x.customglob", false));
+        CHECK(!gi2->is_ignored(repo_canon, "drop.globalign", false));
+      }
+      CHECK(std::find(loaded2.begin(), loaded2.end(),
+                      (fake_home / "custom_global_ignore").string()) != loaded2.end());
+    }
+
+    // E2E check via `sup` CLI with XDG_CONFIG_HOME override (no .gitconfig in clean_home)
+    fs::path clean_home = tmp_root / "v021_clean_home";
+    fs::create_directories(clean_home);
+    auto r_git = run_proc(sup_bin, {"-c", "tok_g", git_repo.string()}, "", "",
+                          {{"HOME", clean_home.string()}, {"XDG_CONFIG_HOME", fake_xdg.string()}});
+    CHECK(r_git.exit_code == 0);
+    // keep.cpp (1) + sub/anchored_global.txt (1) = 2 (drop.globalign & anchored_global.txt ignored)
+    CHECK_MSG(r_git.stdout_str == "2\n", "global gitignore CLI in .git got: " + r_git.stdout_str);
+
+    auto r_ng = run_proc(sup_bin, {"-c", "tok_g", non_git.string()}, "", "",
+                         {{"HOME", clean_home.string()}, {"XDG_CONFIG_HOME", fake_xdg.string()}});
+    CHECK(r_ng.exit_code == 0);
+    CHECK_MSG(r_ng.stdout_str == "1\n", "global gitignore CLI outside .git got: " + r_ng.stdout_str);
+  }
+
+  // 5b. Per-directory precedence: .gitignore -> .ignore -> .rgignore -> .supignore + `!` un-ignore
+  {
+    fs::path prec = tmp_root / "v021_prec";
+    fs::create_directories(prec / ".git");
+    write_text(prec / ".gitignore", "*.a\n*.b\n*.c\n*.d\n");
+    write_text(prec / ".ignore", "!keep.a\n*.from_ignore\n");
+    write_text(prec / ".rgignore", "!keep.b\n!keep.from_ignore\n*.from_rg\n");
+    write_text(prec / ".supignore", "!keep.c\n!keep.from_rg\n*.from_sup\n");
+
+    std::string canon;
+    std::vector<std::string> loaded;
+    auto gi = load_root_gitignore(prec.string(), &canon, &loaded);
+    CHECK(gi != nullptr);
+    if (gi) {
+      CHECK(gi->is_ignored(canon, "drop.a", false));
+      CHECK(!gi->is_ignored(canon, "keep.a", false));           // .ignore un-ignores .gitignore
+      CHECK(!gi->is_ignored(canon, "keep.b", false));           // .rgignore un-ignores .gitignore
+      CHECK(gi->is_ignored(canon, "x.from_ignore", false));
+      CHECK(!gi->is_ignored(canon, "keep.from_ignore", false)); // .rgignore un-ignores .ignore
+      CHECK(!gi->is_ignored(canon, "keep.c", false));           // .supignore un-ignores .gitignore
+      CHECK(gi->is_ignored(canon, "x.from_rg", false));
+      CHECK(!gi->is_ignored(canon, "keep.from_rg", false));     // .supignore un-ignores .rgignore
+      CHECK(gi->is_ignored(canon, "x.from_sup", false));
+      CHECK(gi->is_ignored(canon, "still.d", false));
+    }
+    CHECK(loaded.size() >= 4);
+
+    // Also verify load_child_gitignore merges all 4 in child subdir
+    fs::path sub = prec / "child";
+    fs::create_directories(sub);
+    write_text(sub / ".gitignore", "*.sub\n");
+    write_text(sub / ".supignore", "!unign.sub\n*.sup_only\n");
+    int dfd = ::open(sub.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    CHECK(dfd >= 0);
+    std::vector<std::string> child_loaded;
+    auto cgi = load_child_gitignore(gi, dfd, canon + "/child", 0x0Fu, &child_loaded);
+    ::close(dfd);
+    CHECK(cgi != gi);
+    CHECK(cgi->is_ignored(canon + "/child", "drop.sub", false));
+    CHECK(!cgi->is_ignored(canon + "/child", "unign.sub", false));
+    CHECK(cgi->is_ignored(canon + "/child", "x.sup_only", false));
+    CHECK(child_loaded.size() == 2);
+  }
+
+  // 5c. Git worktree & submodule `.git` regular file (`gitdir:` + `commondir`) loading `info/exclude`
+  {
+    fs::path main_git = tmp_root / "v021_wt_main_git";
+    fs::path wt_gitdir = main_git / "worktrees" / "wt1";
+    fs::create_directories(main_git / "info");
+    fs::create_directories(wt_gitdir / "info");
+    write_text(main_git / "info" / "exclude", "*.common_excl\n*.override_me\n");
+    write_text(wt_gitdir / "commondir", "../..\n");
+    write_text(wt_gitdir / "info" / "exclude", "*.wt_excl\n!keep.override_me\n");
+
+    fs::path wt_dir = tmp_root / "v021_worktree";
+    fs::create_directories(wt_dir);
+    write_text(wt_dir / ".git", "gitdir: ../v021_wt_main_git/worktrees/wt1\n");
+
+    std::string wt_canon;
+    std::vector<std::string> loaded;
+    auto wgi = load_root_gitignore(wt_dir.string(), &wt_canon, &loaded);
+    CHECK(wgi != nullptr);
+    if (wgi) {
+      CHECK(wgi->is_ignored(wt_canon, "a.common_excl", false));
+      CHECK(wgi->is_ignored(wt_canon, "b.wt_excl", false));
+      CHECK(wgi->is_ignored(wt_canon, "drop.override_me", false));
+      CHECK(!wgi->is_ignored(wt_canon, "keep.override_me", false));
+    }
+    bool saw_common = false;
+    bool saw_wt = false;
+    for (const auto& p : loaded) {
+      if (p.find("v021_wt_main_git/info/exclude") != std::string::npos) saw_common = true;
+      if (p.find("worktrees/wt1/info/exclude") != std::string::npos) saw_wt = true;
+    }
+    CHECK(saw_common);
+    CHECK(saw_wt);
+  }
+
+  // 5d. sup-mcp freshness invalidation on `.supignore` and `.ignore` edits!
+  {
+    fs::path fws = tmp_root / "v021_fresh_ignore";
+    fs::create_directories(fws / ".git");
+    write_text(fws / ".gitignore", "*.sup_target\n");
+    write_text(fws / ".supignore", "# initial\n");
+    write_text(fws / ".ignore", "# initial\n");
+    write_text(fws / "a.sup_target", "sup_unignored_token\n");
+    write_text(fws / "b.cpp", "ign_hide_token\n");
+
+    LiveMcpClient client(sup_mcp_bin, fws.string());
+    auto call_ok = [&](int id, const std::string& name, const std::string& args_json) {
+      std::string req = R"({"jsonrpc":"2.0","id":)" + std::to_string(id) +
+                        R"(,"method":"tools/call","params":{"name":")" + name +
+                        R"(","arguments":)" + args_json + "}}";
+      auto resp = client.send_recv(req);
+      const auto* r = resp.get("result");
+      CHECK(r != nullptr && !r->get("isError")->as_bool());
+      return *splm::json::parse(r->get("content")->as_array()[0].get("text")->as_string());
+    };
+
+    // Initially a.sup_target is ignored by .gitignore, b.cpp is visible
+    CHECK(call_ok(1, "sup_search", R"({"pattern":"sup_unignored_token"})").get("total_matches")->as_int() == 0);
+    CHECK(call_ok(2, "sup_search", R"({"pattern":"ign_hide_token"})").get("total_matches")->as_int() == 1);
+
+    // Edit .supignore to un-ignore a.sup_target -> must auto-refresh!
+    write_text(fws / ".supignore", "!a.sup_target\n");
+    auto s3 = call_ok(3, "sup_search", R"({"pattern":"sup_unignored_token"})");
+    CHECK_MSG(s3.get("total_matches")->as_int() == 1, ".supignore edit was stale!");
+
+    // Edit .ignore to hide b.cpp -> must auto-refresh!
+    write_text(fws / ".ignore", "b.cpp\n");
+    auto s4 = call_ok(4, "sup_search", R"({"pattern":"ign_hide_token"})");
+    CHECK_MSG(s4.get("total_matches")->as_int() == 0, ".ignore edit was stale!");
+  }
+
+  // Prepare 3 distinct repositories for multi-workspace MCP E2E tests
+  fs::path repoA = tmp_root / "v021_repoA";
+  fs::path repoB = tmp_root / "v021_repoB";
+  fs::path repoC = tmp_root / "v021_repoC";
+  fs::create_directories(repoA / ".git");
+  fs::create_directories(repoB / ".git");
+  fs::create_directories(repoC / ".git");
+  write_text(repoA / "src" / "a.cpp", "shared_tok\nonly_in_repo_a\n");
+  write_text(repoB / "lib" / "b.cpp", "shared_tok\nonly_in_repo_b\n");
+  write_text(repoC / "pkg" / "c.cpp", "only_in_repo_c\n");
+
+  const std::string canonA = normalize_canon_dir(repoA.string());
+  const std::string canonB = normalize_canon_dir(repoB.string());
+  const std::string canonC = normalize_canon_dir(repoC.string());
+
+  auto json_str = [](const std::string& s) {
+    return splm::json::dump(splm::json::Value(s));
+  };
+
+  // 5e. Explicit global mode (`sup-mcp --allow-any`): cross-repo search, batch, files, index_status, path traversal blocked
+  {
+    std::string rpc;
+    rpc += R"({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"sup_search","arguments":{"workspace":)" +
+           json_str(repoA.string()) + R"(,"pattern":"only_in_repo_a"}}})" "\n";
+    rpc += R"({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"sup_search","arguments":{"workspace":)" +
+           json_str(repoB.string()) + R"(,"pattern":"only_in_repo_b"}}})" "\n";
+    // Cross-repo sup_search_batch: top-level workspace = repoA, query 1 overrides to repoB!
+    rpc += R"({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"sup_search_batch","arguments":{"workspace":)" +
+           json_str(repoA.string()) + R"(,"queries":[{"pattern":"only_in_repo_a"},{"workspace":)" +
+           json_str(repoB.string()) + R"(,"pattern":"only_in_repo_b"}]}}})" "\n";
+    rpc += R"({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"sup_files","arguments":{"workspace":)" +
+           json_str(repoB.string()) + R"(}}})" "\n";
+    rpc += R"({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"sup_index_status","arguments":{"workspace":)" +
+           json_str(repoA.string()) + R"(}}})" "\n";
+    // Path traversal STILL blocked in global mode!
+    rpc += R"({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"sup_search","arguments":{"workspace":)" +
+           json_str(repoA.string()) + R"(,"pattern":"root","path":"../../etc"}}})" "\n";
+
+    auto rm = run_proc(sup_mcp_bin, {"--allow-any"}, rpc);
+    CHECK_MSG(rm.exit_code == 0, rm.stderr_str);
+    std::istringstream iss(rm.stdout_str);
+    std::vector<splm::json::Value> resps;
+    for (std::string l; std::getline(iss, l); ) {
+      if (!l.empty()) resps.push_back(*splm::json::parse(l));
+    }
+    CHECK_MSG(resps.size() == 6, "global mode expected 6 responses, got " + std::to_string(resps.size()));
+    if (resps.size() == 6) {
+      auto parse_ok = [&](size_t idx) {
+        const auto* r = resps[idx].get("result");
+        CHECK(r != nullptr && !r->get("isError")->as_bool());
+        return *splm::json::parse(r->get("content")->as_array()[0].get("text")->as_string());
+      };
+
+      auto sA = parse_ok(0);
+      CHECK(sA.get("workspace")->as_string() == canonA);
+      CHECK(sA.get("total_matches")->as_int() == 1);
+
+      auto sB = parse_ok(1);
+      CHECK(sB.get("workspace")->as_string() == canonB);
+      CHECK(sB.get("total_matches")->as_int() == 1);
+
+      auto batch = parse_ok(2);
+      CHECK(batch.get("query_count")->as_int() == 2);
+      const auto& br0 = batch.get("results")->as_array()[0];
+      const auto& br1 = batch.get("results")->as_array()[1];
+      CHECK(br0.get("workspace")->as_string() == canonA);
+      CHECK(br0.get("total_matches")->as_int() == 1);
+      CHECK(br1.get("workspace")->as_string() == canonB);
+      CHECK(br1.get("total_matches")->as_int() == 1);
+
+      auto filesB = parse_ok(3);
+      CHECK(filesB.get("workspace")->as_string() == canonB);
+      CHECK(filesB.get("total_files")->as_int() == 1);
+
+      auto status = parse_ok(4);
+      CHECK(status.get("sandbox_mode")->as_string() == "global");
+      CHECK(status.get("allowed_roots")->as_array().empty());
+      CHECK(status.get("cached_workspaces")->as_array().size() == 2);
+
+      // Path traversal rejected
+      CHECK(resps[5].get("result")->get("isError")->as_bool() == true);
+      CHECK(resps[5].get("result")->get("content")->as_array()[0].get("text")->as_string().find("escapes") != std::string::npos);
+    }
+  }
+
+  // 5f. Multi-root sandbox (`sup-mcp <repoA> <repoB>` and `--allow-root`): accepts A, A/src, B; rejects C!
+  for (int mode_idx = 0; mode_idx < 2; ++mode_idx) {
+    std::vector<std::string> cli_args = (mode_idx == 0)
+        ? std::vector<std::string>{repoA.string(), repoB.string()}
+        : std::vector<std::string>{"--allow-root", repoA.string(), "--allow-root", repoB.string()};
+
+    std::string rpc;
+    rpc += R"({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"sup_search","arguments":{"pattern":"only_in_repo_a"}}})" "\n";
+    rpc += R"({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"sup_search","arguments":{"workspace":)" +
+           json_str((repoA / "src").string()) + R"(,"pattern":"only_in_repo_a"}}})" "\n";
+    rpc += R"({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"sup_search","arguments":{"workspace":)" +
+           json_str(repoB.string()) + R"(,"pattern":"only_in_repo_b"}}})" "\n";
+    rpc += R"({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"sup_search","arguments":{"workspace":)" +
+           json_str(repoC.string()) + R"(,"pattern":"only_in_repo_c"}}})" "\n";
+    rpc += R"({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"sup_index_status","arguments":{}}})" "\n";
+
+    auto rm = run_proc(sup_mcp_bin, cli_args, rpc);
+    CHECK_MSG(rm.exit_code == 0, rm.stderr_str);
+    std::istringstream iss(rm.stdout_str);
+    std::vector<splm::json::Value> resps;
+    for (std::string l; std::getline(iss, l); ) {
+      if (!l.empty()) resps.push_back(*splm::json::parse(l));
+    }
+    CHECK(resps.size() == 5);
+    if (resps.size() == 5) {
+      CHECK(!resps[0].get("result")->get("isError")->as_bool());
+      CHECK(!resps[1].get("result")->get("isError")->as_bool());
+      CHECK(!resps[2].get("result")->get("isError")->as_bool());
+      // Repo C rejected!
+      CHECK(resps[3].get("result")->get("isError")->as_bool() == true);
+      CHECK(resps[3].get("result")->get("content")->as_array()[0].get("text")->as_string().find("escapes") != std::string::npos);
+
+      auto st = *splm::json::parse(resps[4].get("result")->get("content")->as_array()[0].get("text")->as_string());
+      CHECK(st.get("sandbox_mode")->as_string() == "multi_root");
+      CHECK(st.get("allowed_roots")->as_array().size() == 2);
+    }
+  }
+
+  // 5g. Single-root sandbox (`sup-mcp <repoA>`): accepts Repo A, rejects Repo B!
+  {
+    std::string rpc;
+    rpc += R"({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"sup_search","arguments":{"workspace":)" +
+           json_str(repoA.string()) + R"(,"pattern":"only_in_repo_a"}}})" "\n";
+    rpc += R"({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"sup_search","arguments":{"workspace":)" +
+           json_str(repoB.string()) + R"(,"pattern":"only_in_repo_b"}}})" "\n";
+    rpc += R"({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"sup_index_status","arguments":{}}})" "\n";
+
+    auto rm = run_proc(sup_mcp_bin, {repoA.string()}, rpc);
+    CHECK_MSG(rm.exit_code == 0, rm.stderr_str);
+    std::istringstream iss(rm.stdout_str);
+    std::vector<splm::json::Value> resps;
+    for (std::string l; std::getline(iss, l); ) {
+      if (!l.empty()) resps.push_back(*splm::json::parse(l));
+    }
+    CHECK(resps.size() == 3);
+    if (resps.size() == 3) {
+      CHECK(!resps[0].get("result")->get("isError")->as_bool());
+      CHECK(resps[1].get("result")->get("isError")->as_bool() == true);
+      CHECK(resps[1].get("result")->get("content")->as_array()[0].get("text")->as_string().find("escapes") != std::string::npos);
+      auto st = *splm::json::parse(resps[2].get("result")->get("content")->as_array()[0].get("text")->as_string());
+      CHECK(st.get("sandbox_mode")->as_string() == "single_root");
+      CHECK(st.get("allowed_roots")->as_array().size() == 1);
+    }
+  }
+
+  // 5h. LRU eviction (`--allow-any --max-workspaces 1`): Repo A -> Repo B -> Repo A evicts cleanly
+  //     and leaves ZERO orphan snapshot files or temp directories on exit!
+  {
+    fs::path isolated_tmp = tmp_root / "v021_lru_tmp";
+    fs::create_directories(isolated_tmp);
+
+    auto count_idx_files = [&]() -> size_t {
+      size_t count = 0;
+      std::error_code ec;
+      for (const auto& entry : fs::recursive_directory_iterator(isolated_tmp, ec)) {
+        if (entry.is_regular_file() && entry.path().extension() == ".idx") ++count;
+      }
+      return count;
+    };
+
+    {
+      LiveMcpClient client(sup_mcp_bin,
+                           {"--allow-any", "--max-workspaces", "1"},
+                           {{"TMPDIR", isolated_tmp.string()}});
+      auto call_ok = [&](int id, const std::string& name, const std::string& args_json) {
+        std::string req = R"({"jsonrpc":"2.0","id":)" + std::to_string(id) +
+                          R"(,"method":"tools/call","params":{"name":")" + name +
+                          R"(","arguments":)" + args_json + "}}";
+        auto resp = client.send_recv(req);
+        const auto* r = resp.get("result");
+        CHECK(r != nullptr && !r->get("isError")->as_bool());
+        return *splm::json::parse(r->get("content")->as_array()[0].get("text")->as_string());
+      };
+
+      // Warm Repo A
+      auto sA1 = call_ok(1, "sup_search",
+                         R"({"workspace":)" + json_str(repoA.string()) + R"(,"pattern":"only_in_repo_a"})");
+      CHECK(sA1.get("total_matches")->as_int() == 1);
+      CHECK_MSG(count_idx_files() == 1, "expected 1 idx after Repo A, got " + std::to_string(count_idx_files()));
+
+      // Switch to Repo B -> must evict Repo A and unlink its snapshot!
+      auto sB1 = call_ok(2, "sup_search",
+                         R"({"workspace":)" + json_str(repoB.string()) + R"(,"pattern":"only_in_repo_b"})");
+      CHECK(sB1.get("total_matches")->as_int() == 1);
+      CHECK_MSG(count_idx_files() == 1, "expected 1 idx after eviction to Repo B, got " + std::to_string(count_idx_files()));
+
+      auto stB = call_ok(3, "sup_index_status", R"({"workspace":)" + json_str(repoB.string()) + "}");
+      CHECK(stB.get("cached_workspaces")->as_array().size() == 1);
+      CHECK(stB.get("cached_workspaces")->as_array()[0].get("workspace_root")->as_string() == canonB);
+
+      // Switch back to Repo A -> must evict Repo B cleanly!
+      auto sA2 = call_ok(4, "sup_search",
+                         R"({"workspace":)" + json_str(repoA.string()) + R"(,"pattern":"only_in_repo_a"})");
+      CHECK(sA2.get("total_matches")->as_int() == 1);
+      CHECK_MSG(count_idx_files() == 1, "expected 1 idx after switch back to Repo A, got " + std::to_string(count_idx_files()));
+
+      client.close_and_wait();
+    }
+
+    // After clean exit: zero leftover files OR temp directories!
+    size_t remaining = 0;
+    std::error_code ec;
+    for (auto it = fs::recursive_directory_iterator(isolated_tmp, ec);
+         it != fs::recursive_directory_iterator(); ++it) {
+      ++remaining;
+    }
+    CHECK_MSG(remaining == 0, "orphan files/dirs left in TMPDIR after sup-mcp exit: " + std::to_string(remaining));
+  }
+
+  // 5i. P1-1: Subdir workspace_root + newly created ancestor `.supignore` triggers freshness invalidation!
+  {
+    fs::path mono = tmp_root / "v021_ancestor_fresh";
+    fs::path pkg = mono / "packages" / "app";
+    fs::create_directories(mono / ".git" / "info");
+    write_text(pkg / "keep.cpp", "ancestor_tok\n");
+    write_text(pkg / "hide_me.gen", "ancestor_tok\n");
+
+    LiveMcpClient client(sup_mcp_bin, pkg.string());
+    auto call_ok = [&](int id, const std::string& name, const std::string& args_json) {
+      std::string req = R"({"jsonrpc":"2.0","id":)" + std::to_string(id) +
+                        R"(,"method":"tools/call","params":{"name":")" + name +
+                        R"(","arguments":)" + args_json + "}}";
+      auto resp = client.send_recv(req);
+      const auto* r = resp.get("result");
+      CHECK(r != nullptr && !r->get("isError")->as_bool());
+      return *splm::json::parse(r->get("content")->as_array()[0].get("text")->as_string());
+    };
+
+    // Initially both keep.cpp and hide_me.gen match
+    auto s1 = call_ok(1, "sup_search", R"({"pattern":"ancestor_tok"})");
+    CHECK_MSG(s1.get("total_matches")->as_int() == 2,
+              "expected 2 initial matches in subdir ws, got " +
+                  std::to_string(s1.get("total_matches")->as_int()));
+
+    // Create a brand-new `.supignore` in ancestor repo root (ABOVE workspace_root!)
+    write_text(mono / ".supignore", "*.gen\n");
+    auto s2 = call_ok(2, "sup_search", R"({"pattern":"ancestor_tok"})");
+    CHECK_MSG(s2.get("total_matches")->as_int() == 1,
+              "newly created ancestor .supignore did not invalidate freshness!");
+
+    // Also create `.git/info/exclude` to hide keep.cpp -> must invalidate too!
+    write_text(mono / ".git" / "info" / "exclude", "keep.cpp\n");
+    auto s3 = call_ok(3, "sup_search", R"({"pattern":"ancestor_tok"})");
+    CHECK_MSG(s3.get("total_matches")->as_int() == 0,
+              "newly created .git/info/exclude did not invalidate freshness!");
+  }
+
+  // 5j. P1-3 & P2-1: Symlinked global ~/.gitconfig -> target, core.excludesFile = "" disables default XDG ignore,
+  //     and relative XDG_CONFIG_HOME is ignored per XDG spec!
+  {
+    fs::path dot_store = tmp_root / "v021_dotfiles";
+    fs::path sym_home = tmp_root / "v021_sym_home";
+    fs::path sym_xdg = tmp_root / "v021_sym_xdg";
+    fs::create_directories(dot_store);
+    fs::create_directories(sym_home);
+    write_text(sym_xdg / "git" / "ignore", "*.from_xdg_default\n");
+    write_text(dot_store / "global_ignore_real", "*.from_sym_global\n");
+    write_text(dot_store / "gitconfig_real",
+               "[core]\n"
+               "  excludesFile = ~/linked_global_ignore\n");
+
+    fs::create_symlink(dot_store / "gitconfig_real", sym_home / ".gitconfig");
+    fs::create_symlink(dot_store / "global_ignore_real", sym_home / "linked_global_ignore");
+
+    fs::path grepo = tmp_root / "v021_sym_repo";
+    fs::create_directories(grepo / ".git");
+    write_text(grepo / "a.from_sym_global", "sym_tok\n");
+    write_text(grepo / "b.from_xdg_default", "sym_tok\n");
+
+    {
+      ScopedEnvVar env_home("HOME", sym_home.c_str());
+      ScopedEnvVar env_xdg("XDG_CONFIG_HOME", sym_xdg.c_str());
+
+      std::string rcanon;
+      std::vector<std::string> loaded;
+      std::vector<std::string> watched;
+      auto gi = load_root_gitignore(grepo.string(), &rcanon, &loaded, &watched);
+      CHECK(gi != nullptr);
+      if (gi) {
+        CHECK(gi->is_ignored(rcanon, "a.from_sym_global", false));
+        CHECK(!gi->is_ignored(rcanon, "b.from_xdg_default", false));
+      }
+      // Symlinked ~/.gitconfig must be tracked in loaded_files_out
+      CHECK(std::find(loaded.begin(), loaded.end(),
+                      (sym_home / ".gitconfig").string()) != loaded.end());
+      CHECK(std::find(loaded.begin(), loaded.end(),
+                      (sym_home / "linked_global_ignore").string()) != loaded.end());
+      // $XDG_CONFIG_HOME/git must be tracked in watched_dirs_out
+      CHECK(std::find(watched.begin(), watched.end(),
+                      (sym_xdg / "git").string()) != watched.end());
+
+      // Now set core.excludesFile = "" in symlinked gitconfig -> MUST disable default XDG ignore!
+      write_text(dot_store / "gitconfig_real",
+                 "[core]\n"
+                 "  excludesFile = \"\"\n");
+      std::vector<std::string> loaded_empty;
+      auto gi_empty = load_root_gitignore(grepo.string(), &rcanon, &loaded_empty);
+      CHECK(gi_empty == nullptr || !gi_empty->is_ignored(rcanon, "b.from_xdg_default", false));
+      CHECK(gi_empty == nullptr || !gi_empty->is_ignored(rcanon, "a.from_sym_global", false));
+
+      // Verify relative XDG_CONFIG_HOME is ignored per XDG spec (falls back to $HOME/.config/git/ignore)
+      fs::remove(sym_home / ".gitconfig");
+      write_text(sym_home / ".config" / "git" / "ignore", "*.from_home_dotconfig\n");
+      ScopedEnvVar env_rel_xdg("XDG_CONFIG_HOME", "relative/xdg/path");
+      auto gi_rel = load_root_gitignore(grepo.string(), &rcanon);
+      CHECK(gi_rel != nullptr);
+      if (gi_rel) {
+        CHECK(gi_rel->is_ignored(rcanon, "x.from_home_dotconfig", false));
+        CHECK(!gi_rel->is_ignored(rcanon, "b.from_xdg_default", false));
+      }
+    }
+  }
+
+  // 5k. P1-5, P2-3, P2-4, P2-5: Under --max-workspaces 1:
+  //     - Malformed query in sup_search_batch does NOT evict warm cached Repo A
+  //     - Read-only sup_index_status on uncached Repo B does NOT evict warm cached Repo A
+  //     - sup_index_status includes default_root & workspace alongside workspace_root
+  //     - Relative per-query workspace in sup_search_batch resolves against batch workspace
+  {
+    LiveMcpClient client(sup_mcp_bin, {"--allow-any", "--max-workspaces", "1", repoA.string()});
+    auto call_ok = [&](int id, const std::string& name, const std::string& args_json) {
+      std::string req = R"({"jsonrpc":"2.0","id":)" + std::to_string(id) +
+                        R"(,"method":"tools/call","params":{"name":")" + name +
+                        R"(","arguments":)" + args_json + "}}";
+      auto resp = client.send_recv(req);
+      const auto* r = resp.get("result");
+      CHECK(r != nullptr && !r->get("isError")->as_bool());
+      return *splm::json::parse(r->get("content")->as_array()[0].get("text")->as_string());
+    };
+
+    // Warm Repo A
+    auto sA = call_ok(1, "sup_search",
+                      R"({"workspace":)" + json_str(repoA.string()) + R"(,"pattern":"only_in_repo_a"})");
+    CHECK(sA.get("total_matches")->as_int() == 1);
+
+    // Malformed batch queries targeting Repo B must fail validation BEFORE resolve_workspace() -> Repo A stays cached!
+    auto bad_batch = call_ok(
+        2, "sup_search_batch",
+        R"({"queries":[)"
+        R"({"workspace":)" + json_str(repoB.string()) + R"(,"pattern":""},)"
+        R"({"workspace":)" + json_str(repoB.string()) + R"(,"pattern":"ok","mode":"bogus"},)"
+        R"({"workspace":)" + json_str(repoB.string()) + R"(,"pattern":"ok","mode":"indexed","include_ignored":true},)"
+        R"({"workspace":)" + json_str(repoB.string()) + R"(,"pattern":"ok","max_results":99999})"
+        R"(]})");
+    CHECK(bad_batch.get("query_count")->as_int() == 4);
+    for (size_t qi = 0; qi < 4; ++qi) {
+      CHECK(bad_batch.get("results")->as_array()[qi].get("error") != nullptr);
+    }
+
+    // Read-only sup_index_status on uncached Repo B must report indexed=false and keep Repo A cached!
+    auto stB_ro = call_ok(3, "sup_index_status",
+                          R"({"workspace":)" + json_str(repoB.string()) + "}");
+    CHECK(stB_ro.get("workspace_root")->as_string() == canonB);
+    CHECK(stB_ro.get("workspace")->as_string() == canonB);
+    CHECK(stB_ro.get("default_root")->as_string() == canonA);
+    CHECK(stB_ro.get("indexed")->as_bool() == false);
+    CHECK(stB_ro.get("cached_workspaces")->as_array().size() == 1);
+    CHECK_MSG(stB_ro.get("cached_workspaces")->as_array()[0].get("workspace_root")->as_string() == canonA,
+              "malformed batch or read-only status evicted warm Repo A!");
+    CHECK(stB_ro.get("cached_workspaces")->as_array()[0].get("indexed")->as_bool() == true);
+
+    // Relative per-query workspace in sup_search_batch resolves against top-level batch workspace (repoB -> repoB/lib)!
+    const std::string canonB_lib = normalize_canon_dir((repoB / "lib").string());
+    auto rel_batch = call_ok(
+        4, "sup_search_batch",
+        R"({"workspace":)" + json_str(repoB.string()) +
+        R"(,"queries":[{"workspace":"lib","pattern":"only_in_repo_b"}]})");
+    const auto& rq0 = rel_batch.get("results")->as_array()[0];
+    CHECK(rq0.get("error") == nullptr);
+    CHECK_MSG(rq0.get("workspace")->as_string() == canonB_lib,
+              "expected relative query workspace to resolve against batch workspace");
+    CHECK(rq0.get("total_matches")->as_int() == 1);
+  }
+
+  // 5l. P2-6: Out-of-range --max-workspaces exits with code 2
+  {
+    auto r0 = run_proc(sup_mcp_bin, {"--max-workspaces", "0"});
+    CHECK_MSG(r0.exit_code == 2, "expected exit 2 for --max-workspaces 0, got " + std::to_string(r0.exit_code));
+    auto r0eq = run_proc(sup_mcp_bin, {"--max-workspaces=0"});
+    CHECK_MSG(r0eq.exit_code == 2, "expected exit 2 for --max-workspaces=0, got " + std::to_string(r0eq.exit_code));
+    auto r33 = run_proc(sup_mcp_bin, {"--max-workspaces", "33"});
+    CHECK_MSG(r33.exit_code == 2, "expected exit 2 for --max-workspaces 33, got " + std::to_string(r33.exit_code));
+    auto rneg = run_proc(sup_mcp_bin, {"--max-workspaces", "-5"});
+    CHECK_MSG(rneg.exit_code == 2, "expected exit 2 for --max-workspaces -5, got " + std::to_string(rneg.exit_code));
+  }
+}
+
+// ============================================================================
+// 6. v0.3.0 Upgrades: Incremental Dirty-File Overlay + Grouped-by-File JSON
+// ============================================================================
+void test_v030_overlay_and_grouped_json(const fs::path& tmp_root,
+                                        const std::string& sup_mcp_bin) {
+  // 6a. Incremental overlay lifecycle: edit, create in new subdir, delete,
+  //     ignore-file rebuild escalation, and explicit rebuild compaction.
+  {
+    fs::path ows = tmp_root / "v030_overlay_ws";
+    fs::create_directories(ows / ".git");
+    write_text(ows / "src" / "sub" / "nested.cpp",
+               "int old_symbol = 1;\n"
+               "int shared_sym = 10;\n");
+    write_text(ows / "src" / "deleteme.cpp",
+               "int vanish_symbol = 2;\n"
+               "int shared_sym = 20;\n");
+    write_text(ows / "src" / "hideable.gen",
+               "int gen_symbol = 3;\n");
+
+    LiveMcpClient client(sup_mcp_bin, ows.string());
+    auto call_ok = [&](int id, const std::string& name, const std::string& args_json) {
+      std::string req = R"({"jsonrpc":"2.0","id":)" + std::to_string(id) +
+                        R"(,"method":"tools/call","params":{"name":")" + name +
+                        R"(","arguments":)" + args_json + "}}";
+      auto resp = client.send_recv(req);
+      const auto* r = resp.get("result");
+      CHECK_MSG(r != nullptr && !r->get("isError")->as_bool(),
+                "tool " + name + " failed: " + splm::json::dump(resp));
+      return *splm::json::parse(r->get("content")->as_array()[0].get("text")->as_string());
+    };
+
+    // 1) Initial build -> rebuild_count == 1, overlay == 0/0/0
+    auto init_s = call_ok(1, "sup_search", R"({"pattern":"old_symbol"})");
+    CHECK(init_s.get("total_matches")->as_int() == 1);
+    auto st1 = call_ok(2, "sup_index_status", R"({})");
+    CHECK(st1.get("indexed")->as_bool() == true);
+    CHECK(st1.get("stale")->as_bool() == false);
+    CHECK_MSG(st1.get("rebuild_count")->as_int() == 1,
+              "expected rebuild_count=1, got " + std::to_string(st1.get("rebuild_count")->as_int()));
+    CHECK(st1.get("overlay_dirty_files")->as_int() == 0);
+    CHECK(st1.get("overlay_created_files")->as_int() == 0);
+    CHECK(st1.get("overlay_deleted_files")->as_int() == 0);
+
+    // 2) Edit 1 nested file -> finds new symbol, stops returning old symbol,
+    //    AND rebuild_count stays 1 with overlay_dirty_files == 1!
+    write_text(ows / "src" / "sub" / "nested.cpp",
+               "int brand_new_symbol = 42;\n"
+               "int shared_sym = 10;\n");
+    auto s_new = call_ok(3, "sup_search", R"({"pattern":"brand_new_symbol"})");
+    CHECK_MSG(s_new.get("total_matches")->as_int() == 1, "overlay missed edited new symbol");
+    auto s_old = call_ok(4, "sup_search", R"({"pattern":"old_symbol"})");
+    CHECK_MSG(s_old.get("total_matches")->as_int() == 0, "overlay still returned tombstoned old symbol");
+    auto st2 = call_ok(5, "sup_index_status", R"({})");
+    CHECK(st2.get("stale")->as_bool() == false);
+    CHECK_MSG(st2.get("rebuild_count")->as_int() == 1,
+              "edit triggered unexpected full rebuild! rebuild_count=" +
+                  std::to_string(st2.get("rebuild_count")->as_int()));
+    CHECK_MSG(st2.get("overlay_dirty_files")->as_int() == 1,
+              "expected overlay_dirty_files=1, got " +
+                  std::to_string(st2.get("overlay_dirty_files")->as_int()));
+    CHECK(st2.get("overlay_created_files")->as_int() == 0);
+    CHECK(st2.get("overlay_deleted_files")->as_int() == 0);
+
+    // 3) Create brand-new file inside a brand-new subdir -> sup_search AND sup_files see it
+    //    immediately with rebuild_count == 1 and overlay_created_files == 1!
+    write_text(ows / "fresh_pkg" / "deep" / "added.cpp",
+               "int brand_new_dir_sym = 99;\n"
+               "int shared_sym = 30;\n");
+    auto s_add = call_ok(6, "sup_search", R"({"pattern":"brand_new_dir_sym"})");
+    CHECK_MSG(s_add.get("total_matches")->as_int() == 1, "overlay missed file in new subdir");
+    auto s_add_path = call_ok(7, "sup_search", R"({"pattern":"brand_new_dir_sym","path":"fresh_pkg","glob":"*.cpp"})");
+    CHECK_MSG(s_add_path.get("total_matches")->as_int() == 1, "overlay path+glob filter missed new file");
+    auto f_add = call_ok(8, "sup_files", R"({"path":"fresh_pkg"})");
+    CHECK_MSG(f_add.get("total_files")->as_int() == 1, "sup_files missed file in new subdir");
+    CHECK(f_add.get("files")->as_array()[0].as_string() == "fresh_pkg/deep/added.cpp");
+
+    auto st3 = call_ok(9, "sup_index_status", R"({})");
+    CHECK(st3.get("stale")->as_bool() == false);
+    CHECK_MSG(st3.get("rebuild_count")->as_int() == 1,
+              "create triggered unexpected full rebuild! rebuild_count=" +
+                  std::to_string(st3.get("rebuild_count")->as_int()));
+    CHECK(st3.get("overlay_dirty_files")->as_int() == 1);
+    CHECK_MSG(st3.get("overlay_created_files")->as_int() == 1,
+              "expected overlay_created_files=1, got " +
+                  std::to_string(st3.get("overlay_created_files")->as_int()));
+    CHECK(st3.get("overlay_deleted_files")->as_int() == 0);
+
+    // 4) Delete an indexed file -> sup_search AND sup_files stop returning it immediately
+    //    with rebuild_count == 1 and overlay_deleted_files == 1!
+    fs::remove(ows / "src" / "deleteme.cpp");
+    auto s_del = call_ok(10, "sup_search", R"({"pattern":"vanish_symbol"})");
+    CHECK_MSG(s_del.get("total_matches")->as_int() == 0, "deleted file still matched in sup_search");
+    // shared_sym should now match ONLY nested.cpp (1) + fresh_pkg/deep/added.cpp (1) = 2
+    auto s_shared = call_ok(11, "sup_search", R"({"pattern":"shared_sym"})");
+    CHECK_MSG(s_shared.get("total_matches")->as_int() == 2,
+              "expected 2 shared_sym matches across dirty+created, got " +
+                  std::to_string(s_shared.get("total_matches")->as_int()));
+    auto f_del = call_ok(12, "sup_files", R"({})");
+    CHECK_MSG(f_del.get("total_files")->as_int() == 3,
+              "expected 3 live files after delete, got " +
+                  std::to_string(f_del.get("total_files")->as_int()));
+    bool found_deleted = false;
+    for (const auto& fv : f_del.get("files")->as_array()) {
+      if (fv.as_string() == "src/deleteme.cpp") found_deleted = true;
+    }
+    CHECK(!found_deleted);
+
+    auto st4 = call_ok(13, "sup_index_status", R"({})");
+    CHECK(st4.get("stale")->as_bool() == false);
+    CHECK_MSG(st4.get("rebuild_count")->as_int() == 1,
+              "delete triggered unexpected full rebuild! rebuild_count=" +
+                  std::to_string(st4.get("rebuild_count")->as_int()));
+    CHECK(st4.get("overlay_dirty_files")->as_int() == 1);
+    CHECK(st4.get("overlay_created_files")->as_int() == 1);
+    CHECK_MSG(st4.get("overlay_deleted_files")->as_int() == 1,
+              "expected overlay_deleted_files=1, got " +
+                  std::to_string(st4.get("overlay_deleted_files")->as_int()));
+
+    // 5) Creating `.supignore` DOES trigger atomic full rebuild (rebuild_count == 2, overlay == 0/0/0)!
+    write_text(ows / ".supignore", "*.gen\n");
+    auto s_ign = call_ok(14, "sup_search", R"({"pattern":"gen_symbol"})");
+    CHECK_MSG(s_ign.get("total_matches")->as_int() == 0, ".supignore did not hide gen_symbol");
+    auto st5 = call_ok(15, "sup_index_status", R"({})");
+    CHECK(st5.get("stale")->as_bool() == false);
+    CHECK_MSG(st5.get("rebuild_count")->as_int() == 2,
+              "expected rebuild_count=2 after .supignore creation, got " +
+                  std::to_string(st5.get("rebuild_count")->as_int()));
+    CHECK(st5.get("overlay_dirty_files")->as_int() == 0);
+    CHECK(st5.get("overlay_created_files")->as_int() == 0);
+    CHECK(st5.get("overlay_deleted_files")->as_int() == 0);
+
+    // 6) Explicit `rebuild: true` compacts overlay back to 0 and increments rebuild_count to 3!
+    write_text(ows / "src" / "sub" / "nested.cpp",
+               "int compacted_symbol = 7;\n"
+               "int shared_sym = 10;\n");
+    auto s_pre_compact = call_ok(16, "sup_search", R"({"pattern":"compacted_symbol"})");
+    CHECK(s_pre_compact.get("total_matches")->as_int() == 1);
+    auto st_pre = call_ok(17, "sup_index_status", R"({})");
+    CHECK(st_pre.get("rebuild_count")->as_int() == 2);
+    CHECK(st_pre.get("overlay_dirty_files")->as_int() == 1);
+
+    auto st_compact = call_ok(18, "sup_index_status", R"({"rebuild":true})");
+    CHECK(st_compact.get("stale")->as_bool() == false);
+    CHECK_MSG(st_compact.get("rebuild_count")->as_int() == 3,
+              "expected rebuild_count=3 after explicit rebuild, got " +
+                  std::to_string(st_compact.get("rebuild_count")->as_int()));
+    CHECK(st_compact.get("overlay_dirty_files")->as_int() == 0);
+    CHECK(st_compact.get("overlay_created_files")->as_int() == 0);
+    CHECK(st_compact.get("overlay_deleted_files")->as_int() == 0);
+  }
+
+  // 6b. Grouped-by-file JSON structure & cross-file pagination test
+  {
+    fs::path gws = tmp_root / "v030_grouped_ws";
+    fs::create_directories(gws / ".git");
+    write_text(gws / "a.cpp",
+               "alpha_0\n"
+               "grp_tok line2\n"
+               "mid\n"
+               "grp_tok line4\n"
+               "grp_tok line5\n"
+               "tail\n");
+    write_text(gws / "b.cpp",
+               "grp_tok b1\n"
+               "grp_tok b2\n");
+
+    LiveMcpClient client(sup_mcp_bin, gws.string());
+    auto call_ok = [&](int id, const std::string& name, const std::string& args_json) {
+      std::string req = R"({"jsonrpc":"2.0","id":)" + std::to_string(id) +
+                        R"(,"method":"tools/call","params":{"name":")" + name +
+                        R"(","arguments":)" + args_json + "}}";
+      auto resp = client.send_recv(req);
+      const auto* r = resp.get("result");
+      CHECK_MSG(r != nullptr && !r->get("isError")->as_bool(),
+                "tool " + name + " failed: " + splm::json::dump(resp));
+      return *splm::json::parse(r->get("content")->as_array()[0].get("text")->as_string());
+    };
+
+    // Full unpaginated search: 2 files -> a.cpp (count=3, 3 sorted matches) + b.cpp (count=2, 2 sorted matches)
+    auto full = call_ok(1, "sup_search", R"({"pattern":"grp_tok","context_lines":1})");
+    CHECK(full.get("matches") == nullptr);
+    CHECK(full.get("total_matches")->as_int() == 5);
+    CHECK(full.get("total_files")->as_int() == 2);
+    CHECK(full.get("returned_matches")->as_int() == 5);
+    const auto& files = full.get("files")->as_array();
+    CHECK(files.size() == 2);
+    if (files.size() == 2) {
+      CHECK(files[0].get("path")->as_string() == "a.cpp");
+      CHECK(files[0].get("count")->as_int() == 3);
+      const auto& am = files[0].get("matches")->as_array();
+      CHECK(am.size() == 3);
+      if (am.size() == 3) {
+        CHECK(am[0].get("line")->as_int() == 2);
+        CHECK(am[1].get("line")->as_int() == 4);
+        CHECK(am[2].get("line")->as_int() == 5);
+        CHECK(am[0].get("path") == nullptr);  // No redundant per-match path!
+        CHECK(am[0].get("before") != nullptr);
+        CHECK(am[0].get("after") != nullptr);
+      }
+
+      CHECK(files[1].get("path")->as_string() == "b.cpp");
+      CHECK(files[1].get("count")->as_int() == 2);
+      const auto& bm = files[1].get("matches")->as_array();
+      CHECK(bm.size() == 2);
+      if (bm.size() == 2) {
+        CHECK(bm[0].get("line")->as_int() == 1);
+        CHECK(bm[1].get("line")->as_int() == 2);
+      }
+    }
+
+    // Paginate with max_results=2 across grouped files (pages: [a:2, a:4], [a:5, b:1], [b:2])
+    auto pg1 = call_ok(2, "sup_search", R"({"pattern":"grp_tok","max_results":2,"offset":0})");
+    CHECK(pg1.get("returned_matches")->as_int() == 2);
+    CHECK(pg1.get("truncated")->as_bool() == true);
+    CHECK(pg1.get("next_offset")->as_int() == 2);
+    CHECK(pg1.get("files")->as_array().size() == 1);
+    CHECK(pg1.get("files")->as_array()[0].get("path")->as_string() == "a.cpp");
+    CHECK(pg1.get("files")->as_array()[0].get("count")->as_int() == 3);  // True file count preserved!
+    CHECK(pg1.get("files")->as_array()[0].get("matches")->as_array().size() == 2);
+
+    auto pg2 = call_ok(3, "sup_search", R"({"pattern":"grp_tok","max_results":2,"offset":2})");
+    CHECK(pg2.get("returned_matches")->as_int() == 2);
+    CHECK(pg2.get("next_offset")->as_int() == 4);
+    CHECK(pg2.get("files")->as_array().size() == 2);
+    CHECK(pg2.get("files")->as_array()[0].get("path")->as_string() == "a.cpp");
+    CHECK(pg2.get("files")->as_array()[0].get("matches")->as_array()[0].get("line")->as_int() == 5);
+    CHECK(pg2.get("files")->as_array()[1].get("path")->as_string() == "b.cpp");
+    CHECK(pg2.get("files")->as_array()[1].get("matches")->as_array()[0].get("line")->as_int() == 1);
+
+    auto pg3 = call_ok(4, "sup_search", R"({"pattern":"grp_tok","max_results":2,"offset":4})");
+    CHECK(pg3.get("returned_matches")->as_int() == 1);
+    CHECK(pg3.get("next_offset") == nullptr);
+    CHECK(pg3.get("files")->as_array().size() == 1);
+    CHECK(pg3.get("files")->as_array()[0].get("path")->as_string() == "b.cpp");
+    CHECK(pg3.get("files")->as_array()[0].get("count")->as_int() == 2);
+    CHECK(pg3.get("files")->as_array()[0].get("matches")->as_array()[0].get("line")->as_int() == 2);
+  }
+}
+
+// ============================================================================
+// 7. v0.3.0 Hardening Regressions (Astra 6.3 / Helium Adjudicated Fixes)
+// ============================================================================
+void test_v030_hardening_regressions(const fs::path& tmp_root,
+                                     const std::string& sup_bin,
+                                     const std::string& sup_mcp_bin) {
+  using namespace splm::fast;
+  auto json_str = [](const std::string& s) {
+    return splm::json::dump(splm::json::Value(s));
+  };
+
+  // 7a. P0-1: Bare `sup-mcp` (no args) defaults to `single_root` sandbox on CWD and rejects outside workspaces
+  {
+    fs::path cwd_repo = tmp_root / "v030f_cwd_repo";
+    fs::path outside_repo = tmp_root / "v030f_outside_repo";
+    fs::create_directories(cwd_repo / ".git");
+    fs::create_directories(outside_repo / ".git");
+    write_text(cwd_repo / "inside.cpp", "inside_token\n");
+    write_text(outside_repo / "outside.cpp", "outside_token\n");
+    const std::string canon_cwd = normalize_canon_dir(cwd_repo.string());
+
+    std::string rpc;
+    rpc += R"({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"sup_index_status","arguments":{}}})" "\n";
+    rpc += R"({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"sup_search","arguments":{"pattern":"inside_token"}}})" "\n";
+    rpc += R"({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"sup_search","arguments":{"workspace":)" +
+           json_str(outside_repo.string()) + R"(,"pattern":"outside_token"}}})" "\n";
+
+    auto rm = run_proc(sup_mcp_bin, {}, rpc, cwd_repo.string());
+    CHECK_MSG(rm.exit_code == 0, rm.stderr_str);
+    std::istringstream iss(rm.stdout_str);
+    std::vector<splm::json::Value> resps;
+    for (std::string l; std::getline(iss, l); ) {
+      if (!l.empty()) resps.push_back(*splm::json::parse(l));
+    }
+    CHECK(resps.size() == 3);
+    if (resps.size() == 3) {
+      auto st = *splm::json::parse(resps[0].get("result")->get("content")->as_array()[0].get("text")->as_string());
+      CHECK_MSG(st.get("sandbox_mode")->as_string() == "single_root",
+                "bare sup-mcp must default to single_root, got " + st.get("sandbox_mode")->as_string());
+      CHECK(st.get("allowed_roots")->as_array().size() == 1);
+      if (st.get("allowed_roots")->as_array().size() == 1) {
+        CHECK(st.get("allowed_roots")->as_array()[0].as_string() == canon_cwd);
+      }
+
+      auto s_in = *splm::json::parse(resps[1].get("result")->get("content")->as_array()[0].get("text")->as_string());
+      CHECK(s_in.get("total_matches")->as_int() == 1);
+      // P1-7: Verify freshness_us, elapsed_us, total_us telemetry
+      CHECK(s_in.get("freshness_us") != nullptr && s_in.get("freshness_us")->as_double() >= 0.0);
+      CHECK(s_in.get("elapsed_us") != nullptr && s_in.get("elapsed_us")->as_double() >= 0.0);
+      CHECK(s_in.get("total_us") != nullptr &&
+            s_in.get("total_us")->as_double() >= s_in.get("elapsed_us")->as_double());
+
+      // Outside workspace MUST be rejected in default bare mode!
+      CHECK(resps[2].get("result")->get("isError")->as_bool() == true);
+      CHECK(resps[2].get("result")->get("content")->as_array()[0].get("text")->as_string().find("escapes") != std::string::npos);
+    }
+  }
+
+  // 7b. P1-15: deduplicate_paths & MCP deduplicate_resolved_paths on {"src", "src-old", "src/sub"}
+  {
+    fs::path dws = tmp_root / "v030f_dedup";
+    fs::create_directories(dws / ".git");
+    write_text(dws / "src" / "a.cpp", "dedup_tok\n");
+    write_text(dws / "src" / "sub" / "b.cpp", "dedup_tok\n");
+    write_text(dws / "src-old" / "c.cpp", "dedup_tok\n");
+
+    auto deduped = deduplicate_paths({
+        (dws / "src").string(),
+        (dws / "src-old").string(),
+        (dws / "src" / "sub").string(),
+    });
+    CHECK_MSG(deduped.size() == 2, "expected 2 deduped paths, got " + std::to_string(deduped.size()));
+    if (deduped.size() == 2) {
+      CHECK(deduped[0] == (dws / "src").string());
+      CHECK(deduped[1] == (dws / "src-old").string());
+    }
+
+    auto rc_cli = run_proc(sup_bin, {"-c", "dedup_tok",
+                                     (dws / "src").string(),
+                                     (dws / "src-old").string(),
+                                     (dws / "src" / "sub").string()});
+    CHECK(rc_cli.exit_code == 0);
+    CHECK_MSG(rc_cli.stdout_str == "3\n", "CLI dedup with src-old got: " + rc_cli.stdout_str);
+
+    std::string rpc;
+    rpc += R"({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"sup_search","arguments":{"pattern":"dedup_tok","paths":["src","src-old","src/sub"],"mode":"live"}}})" "\n";
+    rpc += R"({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"sup_search","arguments":{"pattern":"dedup_tok","paths":["src","src-old","src/sub"],"mode":"indexed"}}})" "\n";
+    auto rm = run_proc(sup_mcp_bin, {dws.string()}, rpc);
+    CHECK(rm.exit_code == 0);
+    std::istringstream iss(rm.stdout_str);
+    std::vector<splm::json::Value> resps;
+    for (std::string l; std::getline(iss, l); ) {
+      if (!l.empty()) resps.push_back(*splm::json::parse(l));
+    }
+    CHECK(resps.size() == 2);
+    if (resps.size() == 2) {
+      auto p0 = *splm::json::parse(resps[0].get("result")->get("content")->as_array()[0].get("text")->as_string());
+      auto p1 = *splm::json::parse(resps[1].get("result")->get("content")->as_array()[0].get("text")->as_string());
+      CHECK_MSG(p0.get("total_matches")->as_int() == 3, "MCP live dedup got: " + std::to_string(p0.get("total_matches")->as_int()));
+      CHECK_MSG(p1.get("total_matches")->as_int() == 3, "MCP indexed dedup got: " + std::to_string(p1.get("total_matches")->as_int()));
+    }
+  }
+
+  // 7c. P1-16: `--batch-count -m 1` across 3 matching files returns 3 (per-file cap, not per-worker!)
+  {
+    fs::path bws = tmp_root / "v030f_batch_m";
+    write_text(bws / "f1.txt", "hit\nhit\nhit\n");
+    write_text(bws / "f2.txt", "hit\nhit\n");
+    write_text(bws / "f3.txt", "hit\nhit\nhit\nhit\n");
+
+    auto r = run_proc(sup_bin, {"--batch-count", "-j1", "-m", "1", bws.string(), "hit"});
+    CHECK_MSG(r.exit_code == 0, r.stderr_str);
+    CHECK_MSG(r.stdout_str == "3\n", "--batch-count -m 1 got: " + r.stdout_str);
+  }
+
+  // 7d. P1-11: Single-file `-g` parity between default and `--explain`
+  {
+    fs::path sf = tmp_root / "v030f_single.cpp";
+    write_text(sf, "match_single_tok\n");
+    auto r1 = run_proc(sup_bin, {"-g", "*.md", "match_single_tok", sf.string()});
+    auto r2 = run_proc(sup_bin, {"--explain", "-g", "*.md", "match_single_tok", sf.string()});
+    CHECK_MSG(r1.exit_code == 1 && r1.stdout_str.empty(),
+              "sup -g '*.md' file.cpp should return 0 matches, got rc=" + std::to_string(r1.exit_code));
+    CHECK_MSG(r2.exit_code == 1 && r2.stdout_str.empty(),
+              "sup --explain -g '*.md' file.cpp should return 0 matches, got rc=" + std::to_string(r2.exit_code));
+  }
+
+  // 7e. P1-10 & P1-12: Reject extra positional paths with -I (exit 2) & indexed directory globs (`-g 'src/**'`)
+  {
+    fs::path iws = tmp_root / "v030f_idx_glob";
+    fs::create_directories(iws / ".git");
+    write_text(iws / "src" / "a.cpp", "idx_glob_tok\n");
+    write_text(iws / "src" / "nested" / "b.cpp", "idx_glob_tok\n");
+    write_text(iws / "docs" / "c.md", "idx_glob_tok\n");
+    fs::path idx = tmp_root / "v030f_idx_glob.idx";
+
+    CHECK(run_proc(sup_bin, {"index", iws.string(), idx.string()}).exit_code == 0);
+
+    // Extra positional path with -I -> exit 2
+    auto r_extra = run_proc(sup_bin, {"-I", idx.string(), "idx_glob_tok", "extra_path"});
+    CHECK_MSG(r_extra.exit_code == 2, "expected exit 2 for extra path with -I, got " + std::to_string(r_extra.exit_code));
+
+    // Directory glob `src/**` works from repo root!
+    auto r_glob = run_proc(sup_bin, {"-c", "-I", idx.string(), "-g", "src/**", "idx_glob_tok"}, "", iws.string());
+    CHECK_MSG(r_glob.exit_code == 0, r_glob.stderr_str);
+    CHECK_MSG(r_glob.stdout_str == "2\n", "sup -I -g 'src/**' from repo root got: " + r_glob.stdout_str);
+
+    // Explicit --strip-root also works from any CWD!
+    auto r_sr = run_proc(sup_bin, {"-c", "-I", idx.string(), "--strip-root", iws.string(), "-g", "src/**", "idx_glob_tok"});
+    CHECK_MSG(r_sr.exit_code == 0, r_sr.stderr_str);
+    CHECK_MSG(r_sr.stdout_str == "2\n", "sup -I --strip-root -g 'src/**' got: " + r_sr.stdout_str);
+  }
+
+  // 7f. P0-4: 65 MiB non-ignored binary file does NOT abort snapshot indexing;
+  //           65 MiB non-binary text file cleanly falls back to mode_used="live" with fallback_reason in mode="auto"!
+  {
+    fs::path bws = tmp_root / "v030f_big_files";
+    fs::create_directories(bws / ".git");
+    write_text(bws / "small.cpp", "find_around_big_file\n");
+
+    // Create 65 MiB sparse binary file (leading NUL bytes) via ftruncate
+    const fs::path big_bin = bws / "weights.bin";
+    {
+      int fd = ::open(big_bin.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+      CHECK(fd >= 0);
+      if (fd >= 0) {
+        CHECK(::ftruncate(fd, static_cast<off_t>(65ULL * 1024ULL * 1024ULL)) == 0);
+        ::close(fd);
+      }
+    }
+
+    {
+      std::string rpc = R"({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"sup_search","arguments":{"pattern":"find_around_big_file"}}})" "\n";
+      auto rm = run_proc(sup_mcp_bin, {bws.string()}, rpc);
+      CHECK_MSG(rm.exit_code == 0, rm.stderr_str);
+      auto resp = *splm::json::parse(rm.stdout_str);
+      CHECK(!resp.get("result")->get("isError")->as_bool());
+      auto payload = *splm::json::parse(resp.get("result")->get("content")->as_array()[0].get("text")->as_string());
+      CHECK_MSG(payload.get("mode_used")->as_string() == "indexed",
+                "65 MiB binary should be skipped, keeping mode_used=indexed; got " + payload.get("mode_used")->as_string());
+      CHECK(payload.get("total_matches")->as_int() == 1);
+    }
+
+    // Now remove binary and create a 65 MiB non-binary text file -> mode="auto" must fall back to "live"!
+    fs::remove(big_bin);
+    const fs::path big_txt = bws / "huge_log.txt";
+    {
+      std::ofstream ofs(big_txt, std::ios::binary | std::ios::trunc);
+      std::string chunk(1024 * 1024, 'a');
+      chunk.back() = '\n';
+      for (int mb = 0; mb < 65; ++mb) {
+        ofs.write(chunk.data(), static_cast<std::streamsize>(chunk.size()));
+      }
+    }
+
+    {
+      std::string rpc;
+      rpc += R"({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"sup_search","arguments":{"pattern":"find_around_big_file","mode":"auto"}}})" "\n";
+      rpc += R"({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"sup_search","arguments":{"pattern":"find_around_big_file","mode":"indexed"}}})" "\n";
+      auto rm = run_proc(sup_mcp_bin, {bws.string()}, rpc);
+      CHECK_MSG(rm.exit_code == 0, rm.stderr_str);
+      std::istringstream iss(rm.stdout_str);
+      std::vector<splm::json::Value> resps;
+      for (std::string l; std::getline(iss, l); ) {
+        if (!l.empty()) resps.push_back(*splm::json::parse(l));
+      }
+      CHECK(resps.size() == 2);
+      if (resps.size() == 2) {
+        CHECK(!resps[0].get("result")->get("isError")->as_bool());
+        auto p0 = *splm::json::parse(resps[0].get("result")->get("content")->as_array()[0].get("text")->as_string());
+        CHECK_MSG(p0.get("mode_used")->as_string() == "live",
+                  "mode=auto should fall back to live on >64 MiB text file, got " + p0.get("mode_used")->as_string());
+        CHECK(p0.get("fallback_reason") != nullptr && !p0.get("fallback_reason")->as_string().empty());
+        CHECK(p0.get("total_matches")->as_int() == 1);
+
+        // Explicit mode="indexed" still surfaces the error
+        CHECK(resps[1].get("result")->get("isError")->as_bool() == true);
+      }
+    }
+    fs::remove(big_txt);
+  }
+
+  // 7g. P1-13: Newly created previously-absent ~/.gitconfig + core.excludesFile triggers rebuild
+  {
+    fs::path ghome = tmp_root / "v030f_absent_home";
+    fs::path gxdg = tmp_root / "v030f_absent_xdg";
+    fs::path grepo = tmp_root / "v030f_absent_repo";
+    fs::create_directories(ghome);
+    fs::create_directories(grepo / ".git");
+    write_text(grepo / "keep.cpp", "absent_cfg_tok\n");
+    write_text(grepo / "secret.later", "absent_cfg_tok\n");
+
+    LiveMcpClient client(sup_mcp_bin, {grepo.string()},
+                         {{"HOME", ghome.string()}, {"XDG_CONFIG_HOME", gxdg.string()}});
+    auto call_ok = [&](int id, const std::string& name, const std::string& args_json) {
+      std::string req = R"({"jsonrpc":"2.0","id":)" + std::to_string(id) +
+                        R"(,"method":"tools/call","params":{"name":")" + name +
+                        R"(","arguments":)" + args_json + "}}";
+      auto resp = client.send_recv(req);
+      const auto* r = resp.get("result");
+      CHECK(r != nullptr && !r->get("isError")->as_bool());
+      return *splm::json::parse(r->get("content")->as_array()[0].get("text")->as_string());
+    };
+
+    // Initially neither ~/.gitconfig nor $XDG_CONFIG_HOME/git exists -> both files match
+    auto s1 = call_ok(1, "sup_search", R"({"pattern":"absent_cfg_tok"})");
+    CHECK_MSG(s1.get("total_matches")->as_int() == 2,
+              "expected 2 matches before ~/.gitconfig created, got " + std::to_string(s1.get("total_matches")->as_int()));
+
+    // Now create previously-absent ~/.gitconfig pointing to ~/my_global_excludes
+    write_text(ghome / "my_global_excludes", "*.later\n");
+    write_text(ghome / ".gitconfig", "[core]\n  excludesFile = ~/my_global_excludes\n");
+
+    auto s2 = call_ok(2, "sup_search", R"({"pattern":"absent_cfg_tok"})");
+    CHECK_MSG(s2.get("total_matches")->as_int() == 1,
+              "creating previously-absent ~/.gitconfig did not trigger rebuild!");
+    auto st2 = call_ok(3, "sup_index_status", R"({})");
+    CHECK(st2.get("rebuild_count")->as_int() == 2);
+  }
+
+  // 7h. P1-9 & Helium P2 #4:
+  //     - sup_files invalid args, sup_files include_ignored=true, and invalid regex in sup_search
+  //       targeting Repo B do NOT evict warm cached Repo A under --max-workspaces 1!
+  //     - Exact line_truncated check: literal "..." at length == max_line_chars is NOT flagged as truncated!
+  {
+    fs::path rA = tmp_root / "v030f_lru_A";
+    fs::path rB = tmp_root / "v030f_lru_B";
+    fs::create_directories(rA / ".git");
+    fs::create_directories(rB / ".git");
+    // Exact 40-char line ending with "..." (matching default min max_line_chars=40)
+    const std::string exact_40_dots = "literal_dots_tok_" + std::string(20, 'x') + "...";
+    CHECK(exact_40_dots.size() == 40);
+    write_text(rA / "a.cpp", exact_40_dots + "\n");
+    write_text(rB / "b.cpp", "repo_b_tok\n");
+    const std::string canonA = normalize_canon_dir(rA.string());
+
+    LiveMcpClient client(sup_mcp_bin, {"--allow-any", "--max-workspaces", "1", rA.string()});
+    auto send_call = [&](int id, const std::string& name, const std::string& args_json) {
+      std::string req = R"({"jsonrpc":"2.0","id":)" + std::to_string(id) +
+                        R"(,"method":"tools/call","params":{"name":")" + name +
+                        R"(","arguments":)" + args_json + "}}";
+      return client.send_recv(req);
+    };
+
+    // 1. Warm Repo A + check exact 40-char line ending in "..." is NOT reported as truncated_by max_line_chars!
+    auto r1 = send_call(1, "sup_search",
+                        R"({"workspace":)" + json_str(rA.string()) + R"(,"pattern":"literal_dots_tok","max_line_chars":40})");
+    CHECK(!r1.get("result")->get("isError")->as_bool());
+    auto p1 = *splm::json::parse(r1.get("result")->get("content")->as_array()[0].get("text")->as_string());
+    CHECK(p1.get("total_matches")->as_int() == 1);
+    CHECK_MSG(p1.get("truncated")->as_bool() == false,
+              "exact 40-char line ending in '...' falsely marked truncated!");
+    CHECK(p1.get("truncated_by")->as_array().empty());
+
+    // 2. Invalid sup_files args targeting Repo B -> must fail BEFORE touching LRU!
+    auto r2 = send_call(2, "sup_files",
+                        R"({"workspace":)" + json_str(rB.string()) + R"(,"max_files":999999})");
+    CHECK(r2.get("result")->get("isError")->as_bool() == true);
+
+    // 3. sup_files with include_ignored=true targeting Repo B -> must NOT evict Repo A!
+    auto r3 = send_call(3, "sup_files",
+                        R"({"workspace":)" + json_str(rB.string()) + R"(,"include_ignored":true})");
+    CHECK(!r3.get("result")->get("isError")->as_bool());
+
+    // 4. Invalid regex in sup_search targeting Repo B -> must fail BEFORE touching LRU!
+    auto r4 = send_call(4, "sup_search",
+                        R"({"workspace":)" + json_str(rB.string()) + R"(,"pattern":"[unclosed","regex":true})");
+    CHECK(r4.get("result")->get("isError")->as_bool() == true);
+
+    // 5. Verify Repo A is STILL the warm cached workspace!
+    auto r5 = send_call(5, "sup_index_status", R"({"workspace":)" + json_str(rA.string()) + "}");
+    CHECK(!r5.get("result")->get("isError")->as_bool());
+    auto st5 = *splm::json::parse(r5.get("result")->get("content")->as_array()[0].get("text")->as_string());
+    CHECK(st5.get("indexed")->as_bool() == true);
+    CHECK(st5.get("cached_workspaces")->as_array().size() == 1);
+    CHECK_MSG(st5.get("cached_workspaces")->as_array()[0].get("workspace_root")->as_string() == canonA,
+              "invalid sup_files / include_ignored / bad regex evicted warm Repo A!");
+
+    // 6. Verify sup_search_batch reports freshness_us & elapsed_us
+    auto r6 = send_call(6, "sup_search_batch",
+                        R"({"workspace":)" + json_str(rA.string()) + R"(,"queries":[{"pattern":"literal_dots_tok"}]})");
+    CHECK(!r6.get("result")->get("isError")->as_bool());
+    auto p6 = *splm::json::parse(r6.get("result")->get("content")->as_array()[0].get("text")->as_string());
+    CHECK(p6.get("freshness_us") != nullptr && p6.get("freshness_us")->as_double() >= 0.0);
+    CHECK(p6.get("elapsed_us") != nullptr && p6.get("elapsed_us")->as_double() >= 0.0);
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
-  if (argc < 4) {
-    std::fprintf(stderr, "Usage: %s <sup_bin> <sup_aot_bin> <sup_mcp_bin>\n", argv[0]);
+  if (argc < 3) {
+    std::fprintf(stderr, "Usage: %s <sup_bin> <sup_mcp_bin>\n", argv[0]);
     return 2;
   }
 
@@ -963,7 +2214,10 @@ int main(int argc, char** argv) {
   try {
     test_path_filter_unit(tmp_root);
     test_mini_json_unit();
-    test_cli_and_mcp_e2e(tmp_root, argv[1], argv[2], argv[3]);
+    test_cli_and_mcp_e2e(tmp_root, argv[1], argv[2]);
+    test_v021_upgrades(tmp_root, argv[1], argv[2]);
+    test_v030_overlay_and_grouped_json(tmp_root, argv[2]);
+    test_v030_hardening_regressions(tmp_root, argv[1], argv[2]);
   } catch (const std::exception& e) {
     ++g_failures;
     std::fprintf(stderr, "UNCAUGHT EXCEPTION: %s\n", e.what());

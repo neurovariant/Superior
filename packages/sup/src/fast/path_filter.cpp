@@ -3,11 +3,14 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <filesystem>
+#include <optional>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <unordered_set>
 
 namespace splm::fast {
 
@@ -202,17 +205,30 @@ inline bool has_glob_meta(std::string_view s) noexcept {
   return false;
 }
 
-std::string read_small_file_fd(int fd) {
-  std::string out;
+constexpr std::array<const char*, 4> kDirIgnoreFiles = {
+    ".gitignore",
+    ".ignore",
+    ".rgignore",
+    ".supignore",
+};
+
+struct ReadFileResult {
+  bool exists_regular = false;
+  std::string content;
+};
+
+ReadFileResult read_regular_file_fd(int fd) {
+  ReadFileResult res;
   struct stat st{};
-  if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) return out;
-  // Cap single .gitignore file at 2 MiB to stay bounded
+  if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) return res;
+  res.exists_regular = true;
+  // Cap single ignore/config file at 2 MiB to stay bounded
   const size_t max_sz = 2 * 1024 * 1024;
   const size_t sz = std::min<size_t>(static_cast<size_t>(std::max<off_t>(0, st.st_size)), max_sz);
-  out.resize(sz);
+  res.content.resize(sz);
   size_t got = 0;
   while (got < sz) {
-    ssize_t r = ::read(fd, out.data() + got, sz - got);
+    ssize_t r = ::read(fd, res.content.data() + got, sz - got);
     if (r < 0) {
       if (errno == EINTR) continue;
       break;
@@ -220,16 +236,247 @@ std::string read_small_file_fd(int fd) {
     if (r == 0) break;
     got += static_cast<size_t>(r);
   }
-  out.resize(got);
-  return out;
+  res.content.resize(got);
+  return res;
 }
 
-std::string read_small_file_path(const std::string& path) {
-  int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+ReadFileResult read_regular_file_path(const std::string& path, bool follow_symlinks = false) {
+  int flags = O_RDONLY | O_CLOEXEC;
+  if (!follow_symlinks) flags |= O_NOFOLLOW;
+  int fd = ::open(path.c_str(), flags);
   if (fd < 0) return {};
-  std::string content = read_small_file_fd(fd);
+  ReadFileResult res = read_regular_file_fd(fd);
   ::close(fd);
-  return content;
+  return res;
+}
+
+inline std::string_view trim_ascii_ws(std::string_view s) noexcept {
+  while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r' || s.front() == '\n')) {
+    s.remove_prefix(1);
+  }
+  while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' || s.back() == '\n')) {
+    s.remove_suffix(1);
+  }
+  return s;
+}
+
+inline bool ascii_iequals(std::string_view a, std::string_view b) noexcept {
+  if (a.size() != b.size()) return false;
+  for (size_t i = 0; i < a.size(); ++i) {
+    unsigned char ca = static_cast<unsigned char>(a[i]);
+    unsigned char cb = static_cast<unsigned char>(b[i]);
+    if (ca >= 'A' && ca <= 'Z') ca = static_cast<unsigned char>(ca - 'A' + 'a');
+    if (cb >= 'A' && cb <= 'Z') cb = static_cast<unsigned char>(cb - 'A' + 'a');
+    if (ca != cb) return false;
+  }
+  return true;
+}
+
+// Lightweight zero-subprocess parser for `[core]` -> `excludesFile = ...` in gitconfig files.
+std::optional<std::string> parse_gitconfig_excludes_file(std::string_view content) {
+  bool in_core = false;
+  std::optional<std::string> result;
+
+  size_t pos = 0;
+  const size_t n = content.size();
+  while (pos < n) {
+    size_t eol = content.find('\n', pos);
+    if (eol == std::string_view::npos) eol = n;
+    std::string_view line = content.substr(pos, eol - pos);
+    pos = (eol < n) ? (eol + 1) : n;
+
+    if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+    while (!line.empty() && (line.front() == ' ' || line.front() == '\t')) line.remove_prefix(1);
+    if (line.empty() || line[0] == '#' || line[0] == ';') continue;
+
+    if (line[0] == '[') {
+      const size_t close = line.find(']');
+      if (close == std::string_view::npos) {
+        in_core = false;
+        continue;
+      }
+      const std::string_view header = trim_ascii_ws(line.substr(1, close - 1));
+      in_core = ascii_iequals(header, "core");
+      continue;
+    }
+
+    if (!in_core) continue;
+
+    const size_t eq = line.find('=');
+    if (eq == std::string_view::npos) continue;
+    const std::string_view key = trim_ascii_ws(line.substr(0, eq));
+    if (!ascii_iequals(key, "excludesfile")) continue;
+
+    std::string_view raw = line.substr(eq + 1);
+    while (!raw.empty() && (raw.front() == ' ' || raw.front() == '\t')) raw.remove_prefix(1);
+
+    std::string val;
+    val.reserve(raw.size());
+    bool in_quotes = false;
+    size_t last_significant = 0;
+    for (size_t i = 0; i < raw.size(); ++i) {
+      const char c = raw[i];
+      if (c == '\\' && i + 1 < raw.size()) {
+        const char nc = raw[++i];
+        char out_c = nc;
+        if (nc == 't') out_c = '\t';
+        else if (nc == 'n') out_c = '\n';
+        else if (nc == 'b') out_c = '\b';
+        val.push_back(out_c);
+        last_significant = val.size();
+      } else if (c == '"') {
+        in_quotes = !in_quotes;
+        last_significant = val.size();
+      } else if (!in_quotes && (c == '#' || c == ';')) {
+        break;
+      } else {
+        val.push_back(c);
+        if (in_quotes || (c != ' ' && c != '\t')) {
+          last_significant = val.size();
+        }
+      }
+    }
+    val.resize(last_significant);
+    result = std::move(val);
+  }
+  return result;
+}
+
+std::optional<std::string> resolve_global_gitignore_path(
+    std::vector<std::string>* loaded_files_out,
+    std::vector<std::string>* watched_dirs_out,
+    std::vector<std::string>* candidate_files_out) {
+  const char* xdg_env = std::getenv("XDG_CONFIG_HOME");
+  const char* home_env = std::getenv("HOME");
+
+  // Per XDG Base Directory specification, relative XDG_CONFIG_HOME paths must be ignored.
+  std::string xdg;
+  if (xdg_env && xdg_env[0] == '/') {
+    xdg = xdg_env;
+    while (xdg.size() > 1 && xdg.back() == '/') xdg.pop_back();
+  }
+  std::string home = (home_env && home_env[0] != '\0') ? std::string(home_env) : std::string();
+  while (home.size() > 1 && home.back() == '/') home.pop_back();
+
+  std::string xdg_git_dir;
+  if (!xdg.empty()) {
+    xdg_git_dir = xdg + "/git";
+  } else if (!home.empty()) {
+    xdg_git_dir = home + "/.config/git";
+  }
+  if (watched_dirs_out && !xdg_git_dir.empty()) {
+    watched_dirs_out->push_back(xdg_git_dir);
+  }
+
+  std::optional<std::string> configured;
+
+  // 1. Check $XDG_CONFIG_HOME/git/config (or $HOME/.config/git/config) first
+  if (!xdg_git_dir.empty()) {
+    const std::string xdg_cfg = xdg_git_dir + "/config";
+    if (candidate_files_out) candidate_files_out->push_back(xdg_cfg);
+    auto r = read_regular_file_path(xdg_cfg, /*follow_symlinks=*/true);
+    if (r.exists_regular) {
+      if (loaded_files_out) loaded_files_out->push_back(xdg_cfg);
+      if (auto ef = parse_gitconfig_excludes_file(r.content); ef.has_value()) {
+        configured = std::move(*ef);
+      }
+    }
+  }
+
+  // 2. Check $HOME/.gitconfig (higher precedence than XDG git config, matching git)
+  if (!home.empty()) {
+    const std::string home_cfg = home + "/.gitconfig";
+    if (candidate_files_out) candidate_files_out->push_back(home_cfg);
+    auto r = read_regular_file_path(home_cfg, /*follow_symlinks=*/true);
+    if (r.exists_regular) {
+      if (loaded_files_out) loaded_files_out->push_back(home_cfg);
+      if (auto ef = parse_gitconfig_excludes_file(r.content); ef.has_value()) {
+        configured = std::move(*ef);
+      }
+    }
+  }
+
+  if (configured.has_value()) {
+    // Explicitly setting core.excludesFile = "" disables global excludes (matching Git).
+    if (configured->empty()) return std::nullopt;
+    if ((*configured == "~" || configured->rfind("~/", 0) == 0) && !home.empty()) {
+      *configured = home + configured->substr(1);
+    }
+    return configured;
+  }
+
+  // 3. Default fallback when core.excludesFile is unset
+  if (!xdg_git_dir.empty()) {
+    return xdg_git_dir + "/ignore";
+  }
+  return std::nullopt;
+}
+
+std::vector<std::string> resolve_git_exclude_paths(
+    const std::filesystem::path& git_dir_root,
+    std::vector<std::string>* loaded_files_out,
+    std::vector<std::string>* watched_dirs_out) {
+  std::vector<std::string> excludes;
+  const std::filesystem::path dot_git = git_dir_root / ".git";
+  struct stat st{};
+  if (::lstat(dot_git.c_str(), &st) != 0) return excludes;
+
+  if (S_ISDIR(st.st_mode)) {
+    if (watched_dirs_out) watched_dirs_out->push_back((dot_git / "info").string());
+    excludes.push_back((dot_git / "info" / "exclude").string());
+    return excludes;
+  }
+
+  if (!S_ISREG(st.st_mode)) return excludes;
+
+  // Worktree or submodule: `.git` is a regular file containing `gitdir: <target>`
+  auto dot_git_res = read_regular_file_path(dot_git.string());
+  if (!dot_git_res.exists_regular) return excludes;
+  if (loaded_files_out) loaded_files_out->push_back(dot_git.string());
+
+  std::string_view first_line = dot_git_res.content;
+  const size_t nl = first_line.find('\n');
+  if (nl != std::string_view::npos) first_line = first_line.substr(0, nl);
+  first_line = trim_ascii_ws(first_line);
+
+  constexpr std::string_view kPrefix = "gitdir:";
+  if (first_line.size() < kPrefix.size() ||
+      !ascii_iequals(first_line.substr(0, kPrefix.size()), kPrefix)) {
+    return excludes;
+  }
+  const std::string_view target_sv = trim_ascii_ws(first_line.substr(kPrefix.size()));
+  if (target_sv.empty()) return excludes;
+
+  std::filesystem::path target_p(target_sv);
+  std::filesystem::path gitdir_p = target_p.is_relative() ? (git_dir_root / target_p) : target_p;
+  const std::string gitdir_canon = normalize_canon_dir(gitdir_p.string());
+
+  // Check `<gitdir>/commondir` (used by git worktrees to point back to shared repo `.git`)
+  std::string common_canon;
+  const std::string commondir_file = gitdir_canon + "/commondir";
+  auto common_res = read_regular_file_path(commondir_file);
+  if (common_res.exists_regular) {
+    if (loaded_files_out) loaded_files_out->push_back(commondir_file);
+    std::string_view cline = common_res.content;
+    const size_t cnl = cline.find('\n');
+    if (cnl != std::string_view::npos) cline = cline.substr(0, cnl);
+    cline = trim_ascii_ws(cline);
+    if (!cline.empty()) {
+      std::filesystem::path cp(cline);
+      std::filesystem::path resolved_common =
+          cp.is_relative() ? (std::filesystem::path(gitdir_canon) / cp) : cp;
+      common_canon = normalize_canon_dir(resolved_common.string());
+    }
+  }
+
+  // Shared commondir exclude first (lower precedence), then worktree-local gitdir exclude
+  if (!common_canon.empty() && common_canon != gitdir_canon) {
+    if (watched_dirs_out) watched_dirs_out->push_back(common_canon + "/info");
+    excludes.push_back(common_canon + "/info/exclude");
+  }
+  if (watched_dirs_out) watched_dirs_out->push_back(gitdir_canon + "/info");
+  excludes.push_back(gitdir_canon + "/info/exclude");
+  return excludes;
 }
 
 std::shared_ptr<const GitignoreNode> make_node(
@@ -373,20 +620,32 @@ std::vector<std::string> deduplicate_paths(const std::vector<std::string>& paths
     return a.idx < b.idx;
   });
 
-  auto is_same_or_child = [](const std::string& child, const std::string& parent) noexcept {
-    if (child == parent) return true;
-    if (parent == "/") return !child.empty() && child[0] == '/';
-    return child.size() > parent.size() &&
-           child[parent.size()] == '/' &&
-           child.compare(0, parent.size(), parent) == 0;
+  auto has_kept_ancestor = [](const std::string& p,
+                              const std::unordered_set<std::string>& kept_set) -> bool {
+    if (kept_set.contains(p)) return true;
+    if (kept_set.contains("/")) return !p.empty() && p[0] == '/';
+    size_t pos = p.size();
+    while (pos > 0) {
+      pos = p.rfind('/', pos - 1);
+      if (pos == std::string::npos) break;
+      if (pos == 0) {
+        if (kept_set.contains("/")) return true;
+        break;
+      }
+      if (kept_set.contains(p.substr(0, pos))) return true;
+    }
+    return false;
   };
 
   std::vector<Entry> kept;
   kept.reserve(entries.size());
+  std::unordered_set<std::string> kept_set;
+  kept_set.reserve(entries.size());
   for (const auto& e : entries) {
-    if (!kept.empty() && is_same_or_child(e.canon, kept.back().canon)) {
+    if (has_kept_ancestor(e.canon, kept_set)) {
       continue;
     }
+    kept_set.insert(e.canon);
     kept.push_back(e);
   }
 
@@ -499,21 +758,26 @@ bool GitignoreNode::is_ignored(std::string_view entry_dir_canon,
   return ignored;
 }
 
-std::shared_ptr<const GitignoreNode> load_root_gitignore(const std::string& start_dir,
-                                                         std::string* start_canon_out) {
+std::shared_ptr<const GitignoreNode> load_root_gitignore(
+    const std::string& start_dir,
+    std::string* start_canon_out,
+    std::vector<std::string>* loaded_files_out,
+    std::vector<std::string>* watched_dirs_out,
+    std::vector<std::string>* candidate_files_out) {
   std::string canon = normalize_canon_dir(start_dir);
   if (start_canon_out) *start_canon_out = canon;
 
-  // Walk UP from canon until finding `.git` or hitting filesystem root.
+  // Walk UP from canon until finding `.git` (directory or worktree/submodule regular file)
+  // or hitting filesystem root.
   std::vector<std::filesystem::path> chain;
   std::filesystem::path cur(canon);
   std::filesystem::path git_dir_root;
-  std::error_code ec;
 
   for (int depth = 0; depth < 128; ++depth) {
     chain.push_back(cur);
     std::filesystem::path dot_git = cur / ".git";
-    if (std::filesystem::exists(dot_git, ec)) {
+    struct stat gst{};
+    if (::lstat(dot_git.c_str(), &gst) == 0 && (S_ISDIR(gst.st_mode) || S_ISREG(gst.st_mode))) {
       git_dir_root = cur;
       break;
     }
@@ -524,32 +788,57 @@ std::shared_ptr<const GitignoreNode> load_root_gitignore(const std::string& star
 
   std::shared_ptr<const GitignoreNode> head;
 
-  // Load .git/info/exclude first (lowest precedence, so .gitignore files override it)
   if (!git_dir_root.empty()) {
-    std::string base = git_dir_root.string();
-    while (base.size() > 1 && base.back() == '/') base.pop_back();
-    std::string exclude_path = (git_dir_root / ".git" / "info" / "exclude").string();
-    std::string content = read_small_file_path(exclude_path);
-    if (!content.empty()) {
-      head = make_node(head, base, parse_gitignore_content(content));
-    }
-  }
+    std::string repo_base = git_dir_root.string();
+    while (repo_base.size() > 1 && repo_base.back() == '/') repo_base.pop_back();
 
-  // Only chain ancestor .gitignore files when inside a git repository;
-  // outside a git repo, load only start_dir/.gitignore (plus child .gitignore while walking).
-  if (git_dir_root.empty() && chain.size() > 1) {
+    // 1. Global gitignore (lowest precedence, loaded ONLY inside a `.git` repository)
+    const auto global_path = resolve_global_gitignore_path(
+        loaded_files_out, watched_dirs_out, candidate_files_out);
+    if (global_path.has_value() && !global_path->empty()) {
+      if (candidate_files_out) candidate_files_out->push_back(*global_path);
+      auto r = read_regular_file_path(*global_path, /*follow_symlinks=*/true);
+      if (r.exists_regular) {
+        if (loaded_files_out) loaded_files_out->push_back(*global_path);
+        if (!r.content.empty()) {
+          head = make_node(head, repo_base, parse_gitignore_content(r.content));
+        }
+      }
+    }
+
+    // 2. Git `info/exclude` (standard `.git/` dir or worktree/submodule `gitdir:` + `commondir`)
+    auto exclude_paths = resolve_git_exclude_paths(git_dir_root, loaded_files_out, watched_dirs_out);
+    std::vector<GitignoreRule> exclude_rules;
+    for (const auto& ep : exclude_paths) {
+      if (candidate_files_out) candidate_files_out->push_back(ep);
+      auto r = read_regular_file_path(ep);
+      if (r.exists_regular) {
+        if (loaded_files_out) loaded_files_out->push_back(ep);
+        if (!r.content.empty()) {
+          auto parsed = parse_gitignore_content(r.content);
+          exclude_rules.insert(exclude_rules.end(),
+                               std::make_move_iterator(parsed.begin()),
+                               std::make_move_iterator(parsed.end()));
+        }
+      }
+    }
+    head = make_node(head, repo_base, std::move(exclude_rules));
+  } else if (chain.size() > 1) {
+    // Outside a git repo, do NOT walk up to ancestor ignore files; load only start_dir
+    // (plus child directories while walking).
     chain.resize(1);
   }
 
-  // Chain ancestor .gitignore files from outermost -> innermost (ending at start_dir/.gitignore)
+  // 3. Per-directory ignore files from outermost -> innermost (ending at start_dir):
+  //    `.gitignore` -> `.ignore` -> `.rgignore` -> `.supignore`
   for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
     std::string base = it->string();
     while (base.size() > 1 && base.back() == '/') base.pop_back();
-    std::string gi_path = (*it / ".gitignore").string();
-    std::string content = read_small_file_path(gi_path);
-    if (!content.empty()) {
-      head = make_node(head, base, parse_gitignore_content(content));
-    }
+    if (watched_dirs_out) watched_dirs_out->push_back(base);
+    int dfd = ::open(base.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dfd < 0) continue;
+    head = load_child_gitignore(head, dfd, base, 0x0Fu, loaded_files_out);
+    ::close(dfd);
   }
 
   return head;
@@ -558,15 +847,33 @@ std::shared_ptr<const GitignoreNode> load_root_gitignore(const std::string& star
 std::shared_ptr<const GitignoreNode> load_child_gitignore(
     const std::shared_ptr<const GitignoreNode>& parent,
     int dirfd,
-    const std::string& canon_dir_path) {
-  if (dirfd < 0) return parent;
-  int fd = ::openat(dirfd, ".gitignore", O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-  if (fd < 0) return parent;
-  std::string content = read_small_file_fd(fd);
-  ::close(fd);
-  if (content.empty()) return parent;
-  auto rules = parse_gitignore_content(content);
-  return make_node(parent, canon_dir_path, std::move(rules));
+    const std::string& canon_dir_path,
+    uint8_t present_mask,
+    std::vector<std::string>* loaded_files_out) {
+  if (dirfd < 0 || present_mask == 0) return parent;
+  std::vector<GitignoreRule> merged;
+  for (size_t idx = 0; idx < kDirIgnoreFiles.size(); ++idx) {
+    if ((present_mask & static_cast<uint8_t>(1u << idx)) == 0) continue;
+    const char* fname = kDirIgnoreFiles[idx];
+    int fd = ::openat(dirfd, fname, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) continue;
+    auto res = read_regular_file_fd(fd);
+    ::close(fd);
+    if (!res.exists_regular) continue;
+    if (loaded_files_out) {
+      std::string full = canon_dir_path;
+      if (!full.empty() && full.back() != '/') full.push_back('/');
+      full.append(fname);
+      loaded_files_out->push_back(std::move(full));
+    }
+    if (!res.content.empty()) {
+      auto rules = parse_gitignore_content(res.content);
+      merged.insert(merged.end(),
+                    std::make_move_iterator(rules.begin()),
+                    std::make_move_iterator(rules.end()));
+    }
+  }
+  return make_node(parent, canon_dir_path, std::move(merged));
 }
 
 // ============================================================================

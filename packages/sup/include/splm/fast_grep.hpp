@@ -38,6 +38,7 @@ struct GrepOptions {
   size_t max_count = 0;           // -m / --max-count: max matching lines per file (0 = unlimited)
   size_t max_emitted_per_file = 0; // --max-per-file: cap emitted matches per file while still counting all matches (0 = unlimited)
   size_t max_matches = 0;         // --max-matches: max total matching lines returned globally (0 = unlimited)
+  size_t max_retained_matches = 0; // bound retained GrepMatch structs to deterministic top-K while keeping exact counts (0 = unlimited)
   size_t max_line_chars = 0;      // --max-line-chars: truncate emitted line text at N bytes + "..." (0 = unlimited)
   bool collect_file_counts = false;  // populate GrepStats::file_counts for --per-file / --json
 };

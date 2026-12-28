@@ -31,7 +31,7 @@ COPY CMakeLists.txt ./
 COPY packages ./packages
 
 RUN cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
- && cmake --build build --target sup sup-aot supd sup_server_tests -j"$(nproc)"
+ && cmake --build build --target sup sup-mcp supd sup_agent_tests sup_server_tests -j"$(nproc)"
 
 # ------------------------------------------------------------------------------
 # Optional Test Stage: docker build --target test .
@@ -59,7 +59,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 COPY --from=builder /src/build/supd /usr/local/bin/supd
 COPY --from=builder /src/build/sup /usr/local/bin/sup
-COPY --from=builder /src/build/sup-aot /usr/local/bin/sup-aot
+COPY --from=builder /src/build/sup-mcp /usr/local/bin/sup-mcp
 
 USER 10001:10001
 

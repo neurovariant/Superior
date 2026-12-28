@@ -5,32 +5,30 @@
 <h1 align="center">Superior</h1>
 
 <p align="center">
-  High-performance systems engines in C++23, SIMD (ARM64 NEON / x86-64 SSE2), and Apple Silicon Metal GPU.
+  High-performance code search in C++23 and SIMD (ARM64 NEON / x86-64 AVX2), built for developers and AI coding agents.
 </p>
 
-This monorepo launches with **`packages/sup`** (`sup`, `sup-aot`, `sup-mcp`, `supd`, and `sup-metal`), a unified code search suite built for developers and AI coding agents — covering `.gitignore`-aware NEON/AVX2 CLI search, microsecond AOT trigram snapshots, a native zero-dependency MCP server, Apple Silicon Metal GPU scanning, and a multi-version layered Git HTTP search daemon.
+This monorepo ships **`packages/sup`** (`sup`, `sup-mcp`, and `supd`), a unified code search suite featuring a **one-line multi-workspace MCP server (`sup mcp`) with an incremental dirty-file overlay and token-compact grouped-by-file JSON**, full ignore-stack NEON/AVX2 CLI search + built-in AOT neural-planned `SPLMIDX2` trigram snapshots (`sup index` / `sup -I`), and a multi-version layered Git HTTP search daemon (`supd`).
 
 ## What ships in `packages/sup`
 
-All sibling binaries ship together in the same directory so `sup mcp`, `sup aot`, `sup gpu`, and `sup serve` dispatch seamlessly (including through symlinks).
+All sibling binaries ship together in the same directory so `sup mcp` and `sup serve` dispatch seamlessly (including through symlinks).
 
 | Binary | Mode | Role |
 |---|---|---|
-| `sup` | Unified CLI | Fast `.gitignore`-aware NEON/AVX2 scanner (`sup <pat> [path...]`), index builder (`sup index`), structured `--json` / `--per-file` output, plus wrapper subcommands (`sup mcp`, `sup aot`, `sup gpu`, `sup serve`) |
-| `sup-mcp` | MCP Server (stdio) | Zero-dependency C++23 JSON-RPC 2.0 MCP server for AI coding agents (`sup_search`, `sup_search_batch`, `sup_files`, `sup_index_status`) backed by a warm in-memory snapshot |
-| `sup-aot` | Indexed Snapshot | Zero-daemon AOT neural-planned trigram snapshot engine (`13.0 us` warm on 908 KiB; `104.2 us` warm on 22.85 MiB BIND 9) |
+| `sup` | Unified CLI | Fast ignore-aware NEON/AVX2 scanner (`sup <pat> [path...]`), built-in AOT neural-planned `SPLMIDX2` snapshot builder & searcher (`sup index` / `sup -I`; v0.1 `sup-aot` baseline: `13.0 us` warm on 908 KiB, `104.2 us` warm on 22.85 MiB BIND 9), structured `--json` / `--per-file` output, plus `sup mcp` and `sup serve` dispatch |
+| `sup-mcp` | MCP Server (stdio) | Zero-dependency C++23 JSON-RPC 2.0 multi-workspace MCP server for AI coding agents (`sup_search`, `sup_search_batch`, `sup_files`, `sup_index_status`) backed by an LRU cache of warm in-memory snapshots, an incremental dirty-file overlay (sub-millisecond search + overlay patching on small/medium repos; throttled metadata sync on huge trees), and grouped-by-file JSON |
 | `supd` | Multi-Version HTTP Daemon | Content-addressed `BlobStore` + immutable base/delta Git layers (`libgit2`), `Explain` query telemetry, Prometheus `/metrics`, Helm chart, and Docker image |
-| `sup-metal` | Apple Silicon GPU (macOS only) | Coalesced SWAR 32-core Metal GPU **benchmark scanner** over unified memory — prints JSON timings and match counts, not matching lines (`52.5–60.6 GB/s`) |
 
-**Platform support:** Linux (`x86_64`, `arm64`) and Apple Silicon macOS (`arm64`). `sup-metal` is **Apple Silicon macOS only**. **Windows is not supported.**
+**Platform support:** Linux (`x86_64`, `arm64`) and Apple Silicon macOS (`arm64`). **Windows is not supported.**
 
 ## Install
 
-### Option 1: Portable CLI install script (GitHub Releases, starting with `v0.1.1`)
+### Option 1: Portable CLI install script (GitHub Releases)
 
 Prebuilt zero-dependency CLI archives (`sup-linux-x86_64.tar.gz`, `sup-linux-arm64.tar.gz`, `sup-macos-arm64.tar.gz`) and `SHA256SUMS` ship on [GitHub Releases](https://github.com/neurovariant/Superior/releases):
 
-- **Included in portable archives:** `sup`, `sup-aot`, and `sup-mcp` (plus `sup-metal` on Apple Silicon macOS). Zero third-party runtime dependencies beyond standard OS libraries.
+- **Included in portable archives:** `sup` and `sup-mcp`. Zero third-party runtime dependencies beyond standard OS libraries.
 - **For `supd` (`sup serve`):** Use Docker (below), Homebrew, or build from source so `libgit2`, `zstd`, and `re2` match your platform ABI cleanly.
 
 One-liner:
@@ -47,15 +45,15 @@ less install.sh
 sh install.sh
 ```
 
-Environment overrides: `SUP_VERSION` (default `latest`, e.g. `v0.1.1`) and `SUP_INSTALL_DIR` (default `~/.local/bin`).
+Environment overrides: `SUP_VERSION` (default `latest`, e.g. `v0.3.0`) and `SUP_INSTALL_DIR` (default `~/.local/bin`).
 
 ### Option 2: GitHub Releases archive (manual)
 
-Download the matching `sup-<target>.tar.gz` and `SHA256SUMS` from [GitHub Releases](https://github.com/neurovariant/Superior/releases), verify the checksum, and extract all sibling binaries into the same directory on your `PATH`.
+Download the matching `sup-<target>.tar.gz` and `SHA256SUMS` from [GitHub Releases](https://github.com/neurovariant/Superior/releases), verify the checksum, and extract `sup` and `sup-mcp` into the same directory on your `PATH`.
 
 ### Option 3: Homebrew tap (macOS / Linux — includes `supd`)
 
-Installs `sup`, `sup-aot`, `sup-mcp`, `supd`, and (on macOS) `sup-metal` together from [`neurovariant/homebrew-sup`](https://github.com/neurovariant/homebrew-sup):
+Installs `sup`, `sup-mcp`, and `supd` together from [`neurovariant/homebrew-sup`](https://github.com/neurovariant/homebrew-sup):
 
 ```sh
 brew tap neurovariant/sup
@@ -64,7 +62,7 @@ brew install sup
 
 ### Option 4: Build from source
 
-Install CMake 3.22+, a C++23 compiler, pkg-config, Git, libgit2, zstd, RE2, cpp-httplib, nlohmann/json, and doctest (Homebrew on macOS; see [Dockerfile](Dockerfile) for Debian/Ubuntu packages).
+Install CMake 3.22+, a C++23 compiler, pkg-config, Git, libgit2, zstd, RE2, cpp-httplib, nlohmann/json, and doctest (Homebrew on macOS; see [Dockerfile](Dockerfile) for Debian/Ubuntu packages). For CLI-only builds with zero third-party dependencies, pass `-DSUP_BUILD_DAEMON=OFF`.
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -73,28 +71,63 @@ ctest --test-dir build --output-on-failure
 cmake --install build --prefix ~/.local
 ```
 
-## MCP Server for AI Coding Agents (`sup mcp`)
+## MCP Server for AI Coding Agents (`sup mcp` + `sup_search_batch`)
 
-`sup mcp` (`sup-mcp`) is a native zero-dependency C++23 MCP server over stdio JSON-RPC 2.0. On the first indexed search, it builds a private `.gitignore`-aware `SPLMIDX2` snapshot and pins a warm `GrepV2Session` in memory so subsequent agent searches and batches complete in microseconds without burning context tokens.
+`sup mcp` (`sup-mcp`) is a native zero-dependency C++23 MCP server over stdio JSON-RPC 2.0 built specifically for AI coding agents:
+- **Safe-by-default sandboxing:** Bare `sup mcp` defaults to `single_root` mode restricted to the current working directory (`.`). Pass explicit roots for multi-root allowlisting, or opt into global developer mode explicitly with `--allow-any`.
+- **LRU multi-workspace snapshot cache:** Keeps warm in-memory `SPLMIDX2` snapshots across repositories (default `--max-workspaces 8`, up to `32`) for fast repo switching.
+- **Zero-dependency incremental dirty-file overlay:** File edits, creations (including new subdirectories), and deletions patch an in-memory delta overlay on top of the mmap snapshot (sub-millisecond indexed search + overlay patching on small/medium repos; 250 ms throttled metadata sync on huge trees > 5,000 entries) without triggering a full reindex. Only ignore-rule edits, overlay compaction (`>= 256` files or `> 10%` of repo), or explicit `rebuild: true` trigger an atomic snapshot rebuild.
+- **Token-compact grouped-by-file JSON:** `sup_search` and `sup_search_batch` return matches grouped under `files: [{path, count, matches: [{line, text, before?, after?}]}]` with deterministic `(path, line)` ordering, `offset`/`next_offset` pagination, and `freshness_us`/`elapsed_us`/`total_us` timing telemetry.
+- **Batched round-trips:** Fire up to **25 queries in a single JSON-RPC call via `sup_search_batch`** — even spanning multiple repositories at once.
 
-Add one block to Claude Code, Cursor, Antigravity, or Codex MCP config:
+### Sandboxed single-root & multi-root setup (recommended)
+
+Restrict the server to the current working directory (`["mcp"]`), one explicit repository (`["mcp", "/path/to/repoA"]`), or an explicit multi-root allowlist:
 
 ```json
 {
   "mcpServers": {
     "superior": {
       "command": "sup",
-      "args": ["mcp", "/path/to/your/repo"]
+      "args": ["mcp", "/path/to/repoA", "/path/to/repoB"]
     }
   }
 }
 ```
 
-Exposed MCP tools (all paths strictly sandboxed inside `workspace_root` and returned relative to it):
-- **`sup_search`** — Warm indexed or live search with `path`/`paths`, `glob`/`globs`, `regex`, `pcre`, `word`, `context_lines`, `max_results`, `max_per_file`, `max_line_chars`, and `top_files` summary.
-- **`sup_search_batch`** — Run 1–25 queries in one round-trip against the warm snapshot session.
-- **`sup_files`** — Sorted `.gitignore`-aware workspace file listing with `path`, `glob`/`globs`, and `max_files`.
-- **`sup_index_status`** — Inspect snapshot stats (`files_indexed`, `bytes_indexed`, `build_ms`) or force `rebuild: true`.
+Equivalent flag form: `sup mcp --allow-root /path/to/repoA --allow-root /path/to/repoB --max-workspaces 8`. Any `workspace` outside the allowlist is rejected, and every per-call `path`/`paths` remains strictly sandboxed inside that call's resolved workspace.
+
+### Explicit global developer mode (`--allow-any`)
+
+If you want one global MCP config that lets agents pass any readable local repository via `workspace` without pre-listing roots, opt in explicitly with `--allow-any`:
+
+```json
+{
+  "mcpServers": {
+    "superior": {
+      "command": "sup",
+      "args": ["mcp", "--allow-any"]
+    }
+  }
+}
+```
+
+Even with `--allow-any`, per-call `path`/`paths` arguments remain strictly sandboxed inside that call's resolved `workspace` root.
+
+### Exposed MCP tools
+
+All file paths are strictly sandboxed inside the resolved `workspace` and returned relative to it:
+- **`sup_search_batch`** — Run 1–25 queries in a single JSON-RPC round-trip against warm in-memory snapshots + incremental overlays, with optional top-level `workspace` and per-query `workspace` overrides.
+- **`sup_search`** — Warm indexed (+ overlay) or live search with optional `workspace`, `path`/`paths`, `glob`/`globs`, `regex`, `pcre`, `word`, `context_lines`, `max_results`, `max_per_file`, `max_line_chars`, pagination `offset`, `top_files` summary, and grouped `files: [{path, count, matches}]`.
+- **`sup_files`** — Sorted ignore-aware workspace file listing (base snapshot + incremental overlay) with optional `workspace`, `path`, `glob`/`globs`, and `max_files`.
+- **`sup_index_status`** — Inspect target workspace snapshot stats (`files_indexed`, `bytes_indexed`, `build_ms`, `stale`, `rebuild_count`, `overlay_dirty_files`, `overlay_created_files`, `overlay_deleted_files`), `sandbox_mode`, `allowed_roots`, and `cached_workspaces`, or force `rebuild: true`.
+
+### Full ignore-stack support (`sup`, `sup-mcp`)
+
+All search, file-listing, indexing, and MCP freshness checks share one unified ignore stack (outermost -> innermost, later rule wins, zero subprocess spawns; bypass with `--no-ignore` or `include_ignored: true`):
+1. **Global gitignore** (inside `.git` repos only): `core.excludesFile` from `$XDG_CONFIG_HOME/git/config` / `$HOME/.gitconfig` (with `~/` expansion), falling back to `$XDG_CONFIG_HOME/git/ignore` or `$HOME/.config/git/ignore`.
+2. **Git `info/exclude`**: supports standard `.git/` directories AND Git worktree / submodule `.git` regular files (`gitdir:` + `commondir`).
+3. **Per-directory ignore files** in exact developer precedence order: `.gitignore` -> `.ignore` -> `.rgignore` -> `.supignore` (so `.ignore`, `.rgignore`, and `.supignore` can override or `!` un-ignore `.gitignore` rules).
 
 ## Quick start
 
@@ -103,7 +136,6 @@ Exposed MCP tools (all paths strictly sandboxed inside `workspace_root` and retu
 ```sh
 # Check version across sibling binaries
 sup --version
-sup aot --version
 sup mcp --version
 sup serve --version
 
@@ -113,15 +145,11 @@ sup -c --per-file "BlobStore" packages/sup/src packages/sup/include
 sup -w -g "*.hpp" -C 2 --max-matches 20 "BlobStore" packages/sup
 sup --json -g "*.cpp" "BlobStore" packages/sup
 
-# 2. Build a .gitignore-aware trigram snapshot index and query in microseconds
-sup aot index --snapshot packages/sup repo.idx
-sup aot -c -I repo.idx "BlobStore"
+# 2. Build a .gitignore-aware SPLMIDX2 snapshot index (default --snapshot) and query via the AOT engine
+sup index packages/sup repo.idx
+sup -c -I repo.idx "BlobStore"
 
-# 3. Apple Silicon Metal GPU benchmark scan (macOS only; outputs JSON timings and match counts)
-sup gpu --help
-sup gpu packages/sup 25 1 0:BlobStore 0:LayerCatalog 1:trigram
-
-# 4. Run the multi-version layered Git HTTP search daemon
+# 3. Run the multi-version layered Git HTTP search daemon
 sup serve --listen 127.0.0.1:6070 --data-dir ./index-data --auth-token-file ./token
 ```
 
@@ -152,18 +180,20 @@ post "search?explain=1" '{"Q":"dictCreate","Opts":{"MaxDocDisplayCount":5},"Scop
 
 ## Benchmarks
 
+> **Optional Apple Silicon Metal GPU benchmark:** The standalone Metal coalesced SWAR GPU benchmark scanner lives at [`benchmarks/metal/sup_metal.mm`](benchmarks/metal/sup_metal.mm). Build it on macOS with `-DSUP_BUILD_BENCHMARKS=ON` (`cmake -S . -B build -DSUP_BUILD_BENCHMARKS=ON && cmake --build build --target sup-metal`).
+
 ### 1. Real-World C Codebase: ISC BIND 9 (5,243 Text Files / 22.85 MiB + 94 MiB Working Tree)
 
 Measured live on Apple M1 Max (10C CPU: 8P+2E, 32-core Metal GPU, 32 GiB RAM) across 5,243 tracked text files (`22.85 MiB`, `809,676` lines), 8 queries (`0` to `8,615` hits, including case-insensitive `dnssec`), with 100% parity against `git grep` across every engine except `csearch`\*. Full JSON: [m1_max_bind9.json](benchmarks/reports/m1_max_bind9.json).
 
 | # | Type | Engine | 1-CPU / GPU Wall (p50) | 10-CPU / GPU Kernel (p50) | p95 (10-CPU) |
 |---:|---|---|---:|---:|---:|
-| 1 | IDX | **`sup-aot` (Warm Snapshot)** | **224.4 us** | **104.2 us** | **244.3 us** |
+| 1 | IDX | **`sup` (Warm AOT Snapshot — v0.1 `sup-aot` baseline; unified into `sup` in v0.3)** | **224.4 us** | **104.2 us** | **244.3 us** |
 | 2 | GPU | **`sup-metal` (Batched 8Q)** | **487.0 us/q** | **456.5 us/q** | N/A |
 | 3 | GPU | **`sup-metal` (Sync 1Q)** | **665.2 us** | **456.0 us** | N/A |
 | 4 | IDX | `zoekt-webserver` | 817.9 us | 799.3 us | 7.60 ms |
 | 5 | IDX | **`supd` (HTTP Daemon)** | **1.13 ms** | **888.5 us** | **4.38 ms** |
-| 6 | IDX | **`sup-aot` (Cold CLI `-I`)** | **8.66 ms** | **8.12 ms** | **8.71 ms** |
+| 6 | IDX | **`sup` (Cold CLI `-I` — v0.1 `sup-aot` baseline; unified into `sup` in v0.3)** | **8.66 ms** | **8.12 ms** | **8.71 ms** |
 | 7 | IDX | `csearch` (Google Codesearch)\* | 14.99 ms | 14.79 ms | 52.32 ms |
 | 8 | CLI | `bgrep 0.1.9` (Blood) | 141.45 ms | 76.53 ms | 81.40 ms |
 | 9 | CLI | **`sup` (Non-Indexed NEON)** | **119.56 ms** | **77.62 ms** | **81.61 ms** |
@@ -176,7 +206,7 @@ Measured live on Apple M1 Max (10C CPU: 8P+2E, 32-core Metal GPU, 32 GiB RAM) ac
 
 - **APFS VFS limiter on unindexed CLIs:** Across 5,243 small files on macOS APFS, multi-threaded CLI scanners (`sup`, `bgrep`, `rg`, `git grep`) converge around `~76–81 ms` at 10C because concurrent `open()`/`stat()`/`close()` VFS syscall overhead dominates over SIMD byte scanning. At 1C (`119.56 ms`), `sup` leads `rg` (`135.38 ms`) and `bgrep` (`141.45 ms`).
 - **Full 94 MiB BIND 9 working tree (10-CPU CLI p50):** `sup` **63.95 ms**, `bgrep 0.1.9` `64.93 ms`, `rg 16.0` `69.02 ms`, `ugrep 7.8.5` `180.42 ms`.
-- **BIND 9 index build & size:** `sup-aot` **125.6 ms** (`28.6 MiB`), `cindex` `430.2 ms` (`7.9 MiB`), `supd` **560.2 ms** (`12.1 MiB`), `zoekt-git-index` `2,264.7 ms` (`67.0 MiB`). `sup-metal` reaches **52.5 GB/s** effective GPU bandwidth on the 22.85 MiB text corpus.
+- **BIND 9 index build & size:** `sup index` **125.6 ms** (`28.6 MiB`), `cindex` `430.2 ms` (`7.9 MiB`), `supd` **560.2 ms** (`12.1 MiB`), `zoekt-git-index` `2,264.7 ms` (`67.0 MiB`). `sup-metal` reaches **52.5 GB/s** effective GPU bandwidth on the 22.85 MiB text corpus.
 
 ### 2. Small-Corpus 18-Engine Shootout (39 Files / 908.4 KiB, Apple M1 Max)
 
@@ -184,12 +214,12 @@ Measured on a small 39-file / `908.4 KiB` (`25,789` lines) corpus across 8 queri
 
 | # | Type | Engine | 1-CPU / GPU Wall (p50) | 10-CPU / GPU Kernel (p50) | vs `bgrep` (`5.09 ms`) |
 |---:|---|---|---:|---:|---:|
-| 1 | IDX | **`sup-aot` (Warm Snapshot)** | **13.0 us** | **34.4 us** | **391x** |
+| 1 | IDX | **`sup` (Warm AOT Snapshot — v0.1 `sup-aot` baseline; unified into `sup` in v0.3)** | **13.0 us** | **34.4 us** | **391x** |
 | 2 | GPU | **`sup-metal` (Batched 8Q)** | **150.5 us/q** | **117.8 us/q** | **34x** |
 | 3 | IDX | **`supd` (HTTP Daemon)** | **318.8 us** | **320.7 us** | **16x** |
 | 4 | IDX | `zoekt-webserver` (100k cap) | 342.1 us | 335.4 us | 15x |
 | 5 | GPU | **`sup-metal` (Sync 1Q)** | **477.5 us** | **246.9 us** | **11x** |
-| 6 | IDX | **`sup-aot` (Cold CLI `-I`)** | **4.03 ms** | **3.99 ms** | **1.28x** |
+| 6 | IDX | **`sup` (Cold CLI `-I` — v0.1 `sup-aot` baseline; unified into `sup` in v0.3)** | **4.03 ms** | **3.99 ms** | **1.28x** |
 | 7 | CLI | **`sup` (Non-Indexed NEON)** | **4.52 ms** | **4.49 ms** | **1.13x** |
 | 8 | CLI | `bgrep 0.1.9` (Blood) | 5.24 ms | 5.09 ms | 1.00x |
 | 9 | IDX | `csearch` (Google Codesearch) | 5.42 ms | 5.58 ms | 0.94x |
@@ -203,9 +233,9 @@ Measured on a small 39-file / `908.4 KiB` (`25,789` lines) corpus across 8 queri
 | 17 | CLI | `ag` (Silver Searcher) | 20.01 ms | 19.68 ms | 0.26x |
 | 18 | CLI | `ack 3.10` (Perl) | 41.48 ms | N/A | 0.12x |
 
-- **Cold CLI vs warm snapshot:** `sup-aot` cold CLI (`-I`) measures `4.03 ms` (1C) / `3.99 ms` (10C) including process spawn and `mmap` startup, compared to `13.0 us` warm in-process snapshot query latency.
+- **Cold CLI vs warm snapshot:** `sup` cold CLI (`-I`) measures `4.03 ms` (1C) / `3.99 ms` (10C) including process spawn and `mmap` startup, compared to `13.0 us` warm in-process snapshot query latency.
 - **Metal GPU hardware scaling:** On `908.4 KiB`, Metal is bound by the `~230 us` macOS command-buffer commit floor. Scaled `100x` (`93 MiB`), `sup-metal` scans in **1.91 ms** (**60.6 GB/s**).
-- **Index build times (908.4 KiB):** `sup-aot` **11.9 ms** (`31.4x`), `supd` **42.0 ms** (`8.9x`), `zoekt-git-index` **210.7 ms** (`1.8x`), `cindex` **373.2 ms** (`1.0x`).
+- **Index build times (908.4 KiB):** `sup index` **11.9 ms** (`31.4x`), `supd` **42.0 ms** (`8.9x`), `zoekt-git-index` **210.7 ms** (`1.8x`), `cindex` **373.2 ms** (`1.0x`).
 
 ### 3. Multi-Version Git Indexing (`supd` on Redis 7.2.5 + 7.2.6 + 20 Hotfix Branches)
 

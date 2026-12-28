@@ -1333,10 +1333,26 @@ FileScanResult scan_fd_bounded(int fd, SearchPattern& query, const GrepOptions& 
   }
 
   size_t emitted_this_file = 0;
+  std::vector<size_t> batch_file_counts;
+  if (batch) batch_file_counts.assign(batch->size(), 0);
+  struct BatchCommitter {
+    std::vector<SearchPattern>* batch;
+    std::vector<size_t>* counts;
+    ~BatchCommitter() {
+      if (batch && counts) {
+        for (size_t i = 0; i < batch->size(); ++i) {
+          (*batch)[i].count += (*counts)[i];
+        }
+      }
+    }
+  } batch_committer{batch, &batch_file_counts};
+
   auto scan_piece = [&](const uint8_t* ptr, size_t plen, uint32_t base_line) {
     if (plen == 0) return;
     if (batch) {
-      for (auto& q : *batch) q.scan(ptr, plen, opts, lpath, 1, q.count, {});
+      for (size_t bi = 0; bi < batch->size(); ++bi) {
+        (*batch)[bi].scan(ptr, plen, opts, lpath, 1, batch_file_counts[bi], {});
+      }
     } else {
       query.scan(ptr, plen, opts, lpath, base_line, res.matched_lines, out, &emitted_this_file);
     }
@@ -1598,6 +1614,15 @@ static GrepStats scan_tree(const std::string& root_dir,
   // Single regular file fast path
   struct stat root_st{};
   if (::stat(root_dir.c_str(), &root_st) == 0 && S_ISREG(root_st.st_mode)) {
+    GlobFilter single_glob(opts.globs);
+    if (!single_glob.empty()) {
+      const std::string_view rel(root_dir);
+      if (!single_glob.match_file(rel, GlobFilter::basename_of(rel))) {
+        check_complete();
+        total.elapsed_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        return total;
+      }
+    }
     int fd = ::open(root_dir.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     if (fd >= 0) {
       std::vector<uint8_t> buf;
@@ -1666,6 +1691,36 @@ static GrepStats scan_tree(const std::string& root_dir,
     out.append(nm, nlen);
     return out;
   };
+  auto compact_retained = [](std::vector<GrepMatch>& vec,
+                             size_t cap,
+                             std::string& max_path,
+                             bool& at_cap,
+                             bool force = false) {
+    if (cap == 0) return;
+    if (!force) {
+      if (!at_cap && vec.size() < cap) return;
+      if (at_cap && vec.size() < cap * 2) return;
+    } else if (vec.size() <= cap) {
+      if (vec.size() == cap && !at_cap) {
+        std::sort(vec.begin(), vec.end(), [](const GrepMatch& a, const GrepMatch& b) {
+          if (a.path != b.path) return a.path < b.path;
+          return a.line_no < b.line_no;
+        });
+        max_path = vec.back().path;
+        at_cap = true;
+      }
+      return;
+    }
+    std::sort(vec.begin(), vec.end(), [](const GrepMatch& a, const GrepMatch& b) {
+      if (a.path != b.path) return a.path < b.path;
+      return a.line_no < b.line_no;
+    });
+    if (vec.size() > cap) vec.resize(cap);
+    if (vec.size() == cap) {
+      max_path = vec.back().path;
+      at_cap = true;
+    }
+  };
 
 #if defined(__APPLE__)
   int root_fd = ::open(root_dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
@@ -1714,6 +1769,9 @@ static GrepStats scan_tree(const std::string& root_dir,
                       want_output && fd_sink ? &out_buf : nullptr,
                       want_output ? fd_sink : nullptr,
                       global_emitted_ptr, opts.max_matches, opts.max_line_chars);
+      const size_t retain_cap = (want_output && matches_out) ? opts.max_retained_matches : 0;
+      std::string max_retained_path;
+      bool at_retain_cap = false;
 
       std::vector<DirWork> local_subdirs;
       local_subdirs.reserve(64);
@@ -1721,8 +1779,15 @@ static GrepStats scan_tree(const std::string& root_dir,
         uint32_t name_off;
         uint32_t name_len;
       };
+      struct RawDirEntry {
+        uint32_t name_off;
+        uint32_t name_len;
+        bool is_dir;
+      };
       std::vector<char> name_pool;
       name_pool.reserve(4096);
+      std::vector<RawDirEntry> raw_entries;
+      raw_entries.reserve(128);
       std::vector<FileEntry> local_files;
       local_files.reserve(128);
 
@@ -1766,13 +1831,10 @@ static GrepStats scan_tree(const std::string& root_dir,
         }
 
         if (dirfd >= 0) {
-          std::shared_ptr<const GitignoreNode> cur_gi = dw.gi;
-          if (use_gitignore && !dw.is_root) {
-            cur_gi = load_child_gitignore(cur_gi, dirfd, dw.canon);
-          }
-
+          raw_entries.clear();
           local_files.clear();
           name_pool.clear();
+          uint8_t present_mask = 0;
 
           bool bulk_failed = false;
           bool any_bulk = false;
@@ -1811,9 +1873,15 @@ static GrepStats scan_tree(const std::string& root_dir,
               p += rec_len;
 
               if (!nm || nm[0] == '\0') continue;
+              const size_t slen = (attr_nlen > 0 && nm[attr_nlen - 1] == '\0')
+                  ? static_cast<size_t>(attr_nlen - 1)
+                  : std::strlen(nm);
               if (nm[0] == '.') {
+                if (use_gitignore && !dw.is_root) {
+                  present_mask |= ignore_file_mask(std::string_view(nm, slen));
+                }
                 if (nm[1] == '\0' || (nm[1] == '.' && nm[2] == '\0')) continue;
-                if (std::strcmp(nm, ".git") == 0) continue;
+                if (slen == 4 && std::memcmp(nm, ".git", 4) == 0) continue;
                 if (skip_hidden) continue;
               }
 
@@ -1825,12 +1893,65 @@ static GrepStats scan_tree(const std::string& root_dir,
                 }
               }
 
-              const size_t slen = (attr_nlen > 0 && nm[attr_nlen - 1] == '\0')
-                  ? static_cast<size_t>(attr_nlen - 1)
-                  : std::strlen(nm);
-              const std::string_view name_sv(nm, slen);
+              if (otype == VDIR || otype == VREG) {
+                const uint32_t off = static_cast<uint32_t>(name_pool.size());
+                name_pool.insert(name_pool.end(), nm, nm + slen);
+                name_pool.push_back('\0');
+                raw_entries.push_back({off, static_cast<uint32_t>(slen), otype == VDIR});
+              }
+            }
+          }
 
-              if (otype == VDIR) {
+          DIR* d = nullptr;
+          int active_fd = dirfd;
+          if (bulk_failed) {
+            d = ::fdopendir(dirfd);
+            if (d) {
+              dirfd = -1;
+              active_fd = ::dirfd(d);
+              struct dirent* ent = nullptr;
+              while ((ent = ::readdir(d)) != nullptr) {
+                const char* nm = ent->d_name;
+                const size_t slen = std::strlen(nm);
+                if (nm[0] == '.') {
+                  if (use_gitignore && !dw.is_root) {
+                    present_mask |= ignore_file_mask(std::string_view(nm, slen));
+                  }
+                  if (nm[1] == '\0' || (nm[1] == '.' && nm[2] == '\0')) continue;
+                  if (slen == 4 && std::memcmp(nm, ".git", 4) == 0) continue;
+                  if (skip_hidden) continue;
+                }
+                unsigned char dtype = ent->d_type;
+                if (dtype == DT_UNKNOWN) {
+                  struct stat st{};
+                  if (::fstatat(active_fd, nm, &st, AT_SYMLINK_NOFOLLOW) == 0) {
+                    if (S_ISDIR(st.st_mode)) dtype = DT_DIR;
+                    else if (S_ISREG(st.st_mode)) dtype = DT_REG;
+                  }
+                }
+                if (dtype == DT_DIR || dtype == DT_REG) {
+                  const uint32_t off = static_cast<uint32_t>(name_pool.size());
+                  name_pool.insert(name_pool.end(), nm, nm + slen);
+                  name_pool.push_back('\0');
+                  raw_entries.push_back({off, static_cast<uint32_t>(slen), dtype == DT_DIR});
+                }
+              }
+            } else {
+              active_fd = -1;
+            }
+          }
+
+          if (active_fd >= 0) {
+            std::shared_ptr<const GitignoreNode> cur_gi = dw.gi;
+            if (use_gitignore && !dw.is_root && present_mask != 0) {
+              cur_gi = load_child_gitignore(cur_gi, active_fd, dw.canon, present_mask);
+            }
+
+            for (const auto& re : raw_entries) {
+              const char* nm = name_pool.data() + re.name_off;
+              const size_t slen = re.name_len;
+              const std::string_view name_sv(nm, slen);
+              if (re.is_dir) {
                 if (cur_gi && cur_gi->is_ignored(dw.canon, name_sv, true)) continue;
                 std::string child_rel;
                 if (!glob_filter.empty()) {
@@ -1839,89 +1960,23 @@ static GrepStats scan_tree(const std::string& root_dir,
                   child_rel.push_back('/');
                 }
                 int sfd = -1;
-                if (open_q_fds.load(std::memory_order_relaxed) < kMaxQueuedDirFds) {
-                  sfd = ::openat(dirfd, nm, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+                if (!bulk_failed && open_q_fds.load(std::memory_order_relaxed) < kMaxQueuedDirFds) {
+                  sfd = ::openat(active_fd, nm, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
                   if (sfd >= 0) open_q_fds.fetch_add(1, std::memory_order_relaxed);
                 }
                 std::string child_canon = use_gitignore ? join_path(dw.canon, nm, slen) : std::string{};
                 local_subdirs.push_back({sfd, join_path(dw.path, nm, slen), std::move(child_canon),
                                          std::move(child_rel), cur_gi, false});
-              } else if (otype == VREG) {
+              } else {
                 if (cur_gi && cur_gi->is_ignored(dw.canon, name_sv, false)) continue;
                 if (!glob_filter.empty()) {
                   std::string entry_rel = join_rel(dw.rel_prefix, nm, slen);
                   if (!glob_filter.match_file(entry_rel, name_sv)) continue;
                 }
-                const uint32_t off = static_cast<uint32_t>(name_pool.size());
-                name_pool.insert(name_pool.end(), nm, nm + slen);
-                name_pool.push_back('\0');
-                local_files.push_back({off, static_cast<uint32_t>(slen)});
+                local_files.push_back({re.name_off, re.name_len});
               }
             }
-          }
 
-          if (bulk_failed) {
-            DIR* d = ::fdopendir(dirfd);
-            if (d) {
-              dirfd = -1;
-              const int dfd = ::dirfd(d);
-              struct dirent* ent = nullptr;
-              while ((ent = ::readdir(d)) != nullptr) {
-                if (!opts.collect_file_counts && want_output && out.global_capped()) break;
-                const char* nm = ent->d_name;
-                if (nm[0] == '.') {
-                  if (nm[1] == '\0' || (nm[1] == '.' && nm[2] == '\0')) continue;
-                  if (std::strcmp(nm, ".git") == 0) continue;
-                  if (skip_hidden) continue;
-                }
-                unsigned char dtype = ent->d_type;
-                if (dtype == DT_UNKNOWN) {
-                  struct stat st{};
-                  if (::fstatat(dfd, nm, &st, AT_SYMLINK_NOFOLLOW) == 0) {
-                    if (S_ISDIR(st.st_mode)) dtype = DT_DIR;
-                    else if (S_ISREG(st.st_mode)) dtype = DT_REG;
-                  }
-                }
-                const size_t slen = std::strlen(nm);
-                const std::string_view name_sv(nm, slen);
-                if (dtype == DT_DIR) {
-                  if (cur_gi && cur_gi->is_ignored(dw.canon, name_sv, true)) continue;
-                  std::string child_rel;
-                  if (!glob_filter.empty()) {
-                    child_rel = join_rel(dw.rel_prefix, nm, slen);
-                    if (glob_filter.should_skip_dir(child_rel, name_sv)) continue;
-                    child_rel.push_back('/');
-                  }
-                  std::string child_canon = use_gitignore ? join_path(dw.canon, nm, slen) : std::string{};
-                  local_subdirs.push_back({-1, join_path(dw.path, nm, slen), std::move(child_canon),
-                                           std::move(child_rel), cur_gi, false});
-                } else if (dtype == DT_REG) {
-                  if (cur_gi && cur_gi->is_ignored(dw.canon, name_sv, false)) continue;
-                  if (!glob_filter.empty()) {
-                    std::string entry_rel = join_rel(dw.rel_prefix, nm, slen);
-                    if (!glob_filter.match_file(entry_rel, name_sv)) continue;
-                  }
-                  int fd = ::openat(dfd, nm, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-                  if (fd < 0) continue;
-                  path_scratch.clear();
-                  LazyPath lp = LazyPath::from_parts(&dw.path, nm, slen, &path_scratch);
-                  auto r = scan_fd_bounded(fd, local, opts, rbuf, lp,
-                                           out, false, batch ? &wo.counts : nullptr);
-                  ::close(fd);
-                  ++wo.files_scanned;
-                  wo.bytes_scanned += r.bytes;
-                  if (r.matched_lines > 0) {
-                    ++wo.files_matched;
-                    wo.lines_matched += r.matched_lines;
-                    if (opts.collect_file_counts) {
-                      wo.file_counts.emplace_back(std::string(lp.resolve()), r.matched_lines);
-                    }
-                  }
-                }
-              }
-              ::closedir(d);
-            }
-          } else {
             if (!local_subdirs.empty()) {
               std::lock_guard<std::mutex> lk(q_mtx);
               for (auto& s : local_subdirs) dir_q.push_back(std::move(s));
@@ -1932,12 +1987,14 @@ static GrepStats scan_tree(const std::string& root_dir,
             for (const auto& fe : local_files) {
               if (!opts.collect_file_counts && want_output && out.global_capped()) break;
               const char* nm = name_pool.data() + fe.name_off;
-              int fd = ::openat(dirfd, nm, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+              int fd = ::openat(active_fd, nm, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
               if (fd < 0) continue;
               path_scratch.clear();
               LazyPath lp = LazyPath::from_parts(&dw.path, nm, fe.name_len, &path_scratch);
+              const bool skip_emit = (at_retain_cap && lp.resolve() > max_retained_path);
               auto r = scan_fd_bounded(fd, local, opts, rbuf, lp,
-                                       out, false, batch ? &wo.counts : nullptr);
+                                       skip_emit ? MatchOutput{} : out,
+                                       false, batch ? &wo.counts : nullptr);
               ::close(fd);
               ++wo.files_scanned;
               wo.bytes_scanned += r.bytes;
@@ -1947,11 +2004,15 @@ static GrepStats scan_tree(const std::string& root_dir,
                 if (opts.collect_file_counts) {
                   wo.file_counts.emplace_back(std::string(lp.resolve()), r.matched_lines);
                 }
+                if (retain_cap > 0 && !skip_emit) {
+                  compact_retained(wo.matches, retain_cap, max_retained_path, at_retain_cap);
+                }
               }
             }
           }
 
-          if (dirfd >= 0) ::close(dirfd);
+          if (d) ::closedir(d);
+          else if (dirfd >= 0) ::close(dirfd);
         }
 
         {
@@ -1969,6 +2030,9 @@ static GrepStats scan_tree(const std::string& root_dir,
         }
       }
 
+      if (retain_cap > 0 && wo.matches.size() > retain_cap) {
+        compact_retained(wo.matches, retain_cap, max_retained_path, at_retain_cap, /*force=*/true);
+      }
       if (fd_sink && !out_buf.empty()) fd_sink->flush_buffer(out_buf);
     } catch (...) {
       wo.error = std::current_exception();
@@ -2018,8 +2082,20 @@ static GrepStats scan_tree(const std::string& root_dir,
                       want_output && fd_sink ? &out_buf : nullptr,
                       want_output ? fd_sink : nullptr,
                       global_emitted_ptr, opts.max_matches, opts.max_line_chars);
+      const size_t retain_cap = (want_output && matches_out) ? opts.max_retained_matches : 0;
+      std::string max_retained_path;
+      bool at_retain_cap = false;
       std::vector<PosixDirWork> local_subdirs;
       local_subdirs.reserve(64);
+      struct RawDirEntry {
+        uint32_t name_off;
+        uint32_t name_len;
+        bool is_dir;
+      };
+      std::vector<char> name_pool;
+      name_pool.reserve(4096);
+      std::vector<RawDirEntry> raw_entries;
+      raw_entries.reserve(128);
 
       while (true) {
         PosixDirWork dw;
@@ -2051,21 +2127,23 @@ static GrepStats scan_tree(const std::string& root_dir,
             }
           }
         }
-        std::shared_ptr<const GitignoreNode> cur_gi = dw.gi;
-        if (raw_dirfd >= 0 && use_gitignore && !dw.is_root) {
-          cur_gi = load_child_gitignore(cur_gi, raw_dirfd, dw.canon);
-        }
         DIR* d = (raw_dirfd >= 0) ? ::fdopendir(raw_dirfd) : nullptr;
         if (!d && raw_dirfd >= 0) ::close(raw_dirfd);
         if (d) {
           const int dirfd = ::dirfd(d);
+          raw_entries.clear();
+          name_pool.clear();
+          uint8_t present_mask = 0;
           struct dirent* ent = nullptr;
           while ((ent = ::readdir(d)) != nullptr) {
-            if (!opts.collect_file_counts && want_output && out.global_capped()) break;
             const char* nm = ent->d_name;
+            const size_t slen = std::strlen(nm);
             if (nm[0] == '.') {
+              if (use_gitignore && !dw.is_root) {
+                present_mask |= ignore_file_mask(std::string_view(nm, slen));
+              }
               if (nm[1] == '\0' || (nm[1] == '.' && nm[2] == '\0')) continue;
-              if (std::strcmp(nm, ".git") == 0) continue;
+              if (slen == 4 && std::memcmp(nm, ".git", 4) == 0) continue;
               if (skip_hidden) continue;
             }
             unsigned char dtype = ent->d_type;
@@ -2076,9 +2154,25 @@ static GrepStats scan_tree(const std::string& root_dir,
                 else if (S_ISREG(st.st_mode)) dtype = DT_REG;
               }
             }
-            const size_t slen = std::strlen(nm);
+            if (dtype == DT_DIR || dtype == DT_REG) {
+              const uint32_t off = static_cast<uint32_t>(name_pool.size());
+              name_pool.insert(name_pool.end(), nm, nm + slen);
+              name_pool.push_back('\0');
+              raw_entries.push_back({off, static_cast<uint32_t>(slen), dtype == DT_DIR});
+            }
+          }
+
+          std::shared_ptr<const GitignoreNode> cur_gi = dw.gi;
+          if (use_gitignore && !dw.is_root && present_mask != 0) {
+            cur_gi = load_child_gitignore(cur_gi, dirfd, dw.canon, present_mask);
+          }
+
+          for (const auto& re : raw_entries) {
+            if (!opts.collect_file_counts && want_output && out.global_capped()) break;
+            const char* nm = name_pool.data() + re.name_off;
+            const size_t slen = re.name_len;
             const std::string_view name_sv(nm, slen);
-            if (dtype == DT_DIR) {
+            if (re.is_dir) {
               if (cur_gi && cur_gi->is_ignored(dw.canon, name_sv, true)) continue;
               std::string child_rel;
               if (!glob_filter.empty()) {
@@ -2089,7 +2183,7 @@ static GrepStats scan_tree(const std::string& root_dir,
               std::string child_canon = use_gitignore ? join_path(dw.canon, nm, slen) : std::string{};
               local_subdirs.push_back({join_path(dir_path, nm, slen), std::move(child_canon),
                                        std::move(child_rel), cur_gi, false});
-            } else if (dtype == DT_REG) {
+            } else {
               if (cur_gi && cur_gi->is_ignored(dw.canon, name_sv, false)) continue;
               if (!glob_filter.empty()) {
                 std::string entry_rel = join_rel(dw.rel_prefix, nm, slen);
@@ -2099,8 +2193,10 @@ static GrepStats scan_tree(const std::string& root_dir,
               if (fd < 0) continue;
               path_scratch.clear();
               LazyPath lp = LazyPath::from_parts(&dir_path, nm, slen, &path_scratch);
+              const bool skip_emit = (at_retain_cap && lp.resolve() > max_retained_path);
               auto r = scan_fd_bounded(fd, local, opts, rbuf, lp,
-                                       out, false, batch ? &wo.counts : nullptr);
+                                       skip_emit ? MatchOutput{} : out,
+                                       false, batch ? &wo.counts : nullptr);
               ::close(fd);
               ++wo.files_scanned;
               wo.bytes_scanned += r.bytes;
@@ -2109,6 +2205,9 @@ static GrepStats scan_tree(const std::string& root_dir,
                 wo.lines_matched += r.matched_lines;
                 if (opts.collect_file_counts) {
                   wo.file_counts.emplace_back(std::string(lp.resolve()), r.matched_lines);
+                }
+                if (retain_cap > 0 && !skip_emit) {
+                  compact_retained(wo.matches, retain_cap, max_retained_path, at_retain_cap);
                 }
               }
             }
@@ -2131,6 +2230,9 @@ static GrepStats scan_tree(const std::string& root_dir,
         }
       }
 
+      if (retain_cap > 0 && wo.matches.size() > retain_cap) {
+        compact_retained(wo.matches, retain_cap, max_retained_path, at_retain_cap, /*force=*/true);
+      }
       if (fd_sink && !out_buf.empty()) fd_sink->flush_buffer(out_buf);
     } catch (...) {
       wo.error = std::current_exception();
@@ -2191,6 +2293,13 @@ static size_t list_tree(const std::string& root_dir,
                         FdSink* fd_sink) {
   struct stat root_st{};
   if (::stat(root_dir.c_str(), &root_st) == 0 && S_ISREG(root_st.st_mode)) {
+    GlobFilter single_glob(opts.globs);
+    if (!single_glob.empty()) {
+      const std::string_view rel(root_dir);
+      if (!single_glob.match_file(rel, GlobFilter::basename_of(rel))) {
+        return 0;
+      }
+    }
     if (fd_sink) {
       std::string line = root_dir;
       line.push_back('\n');
@@ -2282,6 +2391,15 @@ static size_t list_tree(const std::string& root_dir,
       if (fd_sink) out_buf.reserve(MatchOutput::kFlushThreshold);
       std::vector<DirWork> local_subdirs;
       local_subdirs.reserve(64);
+      struct RawListEntry {
+        uint32_t name_off;
+        uint32_t name_len;
+        bool is_dir;
+      };
+      std::vector<char> name_pool;
+      name_pool.reserve(4096);
+      std::vector<RawListEntry> raw_entries;
+      raw_entries.reserve(128);
 
       while (true) {
         if (!has_local) {
@@ -2318,10 +2436,9 @@ static size_t list_tree(const std::string& root_dir,
         }
 
         if (dirfd >= 0) {
-          std::shared_ptr<const GitignoreNode> cur_gi = dw.gi;
-          if (use_gitignore && !dw.is_root) {
-            cur_gi = load_child_gitignore(cur_gi, dirfd, dw.canon);
-          }
+          raw_entries.clear();
+          name_pool.clear();
+          uint8_t present_mask = 0;
 
           bool bulk_failed = false;
           bool any_bulk = false;
@@ -2361,9 +2478,15 @@ static size_t list_tree(const std::string& root_dir,
               p += rec_len;
 
               if (!nm || nm[0] == '\0') continue;
+              const size_t slen = (attr_nlen > 0 && nm[attr_nlen - 1] == '\0')
+                  ? static_cast<size_t>(attr_nlen - 1)
+                  : std::strlen(nm);
               if (nm[0] == '.') {
+                if (use_gitignore && !dw.is_root) {
+                  present_mask |= ignore_file_mask(std::string_view(nm, slen));
+                }
                 if (nm[1] == '\0' || (nm[1] == '.' && nm[2] == '\0')) continue;
-                if (std::strcmp(nm, ".git") == 0) continue;
+                if (slen == 4 && std::memcmp(nm, ".git", 4) == 0) continue;
                 if (skip_hidden) continue;
               }
 
@@ -2375,12 +2498,65 @@ static size_t list_tree(const std::string& root_dir,
                 }
               }
 
-              const size_t slen = (attr_nlen > 0 && nm[attr_nlen - 1] == '\0')
-                  ? static_cast<size_t>(attr_nlen - 1)
-                  : std::strlen(nm);
-              const std::string_view name_sv(nm, slen);
+              if (otype == VDIR || otype == VREG) {
+                const uint32_t off = static_cast<uint32_t>(name_pool.size());
+                name_pool.insert(name_pool.end(), nm, nm + slen);
+                name_pool.push_back('\0');
+                raw_entries.push_back({off, static_cast<uint32_t>(slen), otype == VDIR});
+              }
+            }
+          }
 
-              if (otype == VDIR) {
+          DIR* d = nullptr;
+          int active_fd = dirfd;
+          if (bulk_failed) {
+            d = ::fdopendir(dirfd);
+            if (d) {
+              dirfd = -1;
+              active_fd = ::dirfd(d);
+              struct dirent* ent = nullptr;
+              while ((ent = ::readdir(d)) != nullptr) {
+                const char* nm = ent->d_name;
+                const size_t slen = std::strlen(nm);
+                if (nm[0] == '.') {
+                  if (use_gitignore && !dw.is_root) {
+                    present_mask |= ignore_file_mask(std::string_view(nm, slen));
+                  }
+                  if (nm[1] == '\0' || (nm[1] == '.' && nm[2] == '\0')) continue;
+                  if (slen == 4 && std::memcmp(nm, ".git", 4) == 0) continue;
+                  if (skip_hidden) continue;
+                }
+                unsigned char dtype = ent->d_type;
+                if (dtype == DT_UNKNOWN) {
+                  struct stat st{};
+                  if (::fstatat(active_fd, nm, &st, AT_SYMLINK_NOFOLLOW) == 0) {
+                    if (S_ISDIR(st.st_mode)) dtype = DT_DIR;
+                    else if (S_ISREG(st.st_mode)) dtype = DT_REG;
+                  }
+                }
+                if (dtype == DT_DIR || dtype == DT_REG) {
+                  const uint32_t off = static_cast<uint32_t>(name_pool.size());
+                  name_pool.insert(name_pool.end(), nm, nm + slen);
+                  name_pool.push_back('\0');
+                  raw_entries.push_back({off, static_cast<uint32_t>(slen), dtype == DT_DIR});
+                }
+              }
+            } else {
+              active_fd = -1;
+            }
+          }
+
+          if (active_fd >= 0) {
+            std::shared_ptr<const GitignoreNode> cur_gi = dw.gi;
+            if (use_gitignore && !dw.is_root && present_mask != 0) {
+              cur_gi = load_child_gitignore(cur_gi, active_fd, dw.canon, present_mask);
+            }
+
+            for (const auto& re : raw_entries) {
+              const char* nm = name_pool.data() + re.name_off;
+              const size_t slen = re.name_len;
+              const std::string_view name_sv(nm, slen);
+              if (re.is_dir) {
                 if (cur_gi && cur_gi->is_ignored(dw.canon, name_sv, true)) continue;
                 std::string child_rel;
                 if (!glob_filter.empty()) {
@@ -2389,8 +2565,8 @@ static size_t list_tree(const std::string& root_dir,
                   child_rel.push_back('/');
                 }
                 int sfd = -1;
-                if (local_subdirs.empty()) {
-                  sfd = ::openat(dirfd, nm, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+                if (!bulk_failed && local_subdirs.empty()) {
+                  sfd = ::openat(active_fd, nm, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
                 }
                 std::string sub;
                 sub.reserve(dw.prefix.size() + slen + 1);
@@ -2400,7 +2576,7 @@ static size_t list_tree(const std::string& root_dir,
                 std::string child_canon = use_gitignore ? join_canon(dw.canon, nm, slen) : std::string{};
                 local_subdirs.push_back({sfd, std::move(sub), std::move(child_canon),
                                          std::move(child_rel), cur_gi, false});
-              } else if (otype == VREG) {
+              } else {
                 if (cur_gi && cur_gi->is_ignored(dw.canon, name_sv, false)) continue;
                 if (!glob_filter.empty()) {
                   std::string entry_rel = join_rel(dw.rel_prefix, nm, slen);
@@ -2425,73 +2601,8 @@ static size_t list_tree(const std::string& root_dir,
             }
           }
 
-          if (bulk_failed) {
-            DIR* d = ::fdopendir(dirfd);
-            if (d) {
-              dirfd = -1;
-              const int dfd = ::dirfd(d);
-              struct dirent* ent = nullptr;
-              while ((ent = ::readdir(d)) != nullptr) {
-                const char* nm = ent->d_name;
-                if (nm[0] == '.') {
-                  if (nm[1] == '\0' || (nm[1] == '.' && nm[2] == '\0')) continue;
-                  if (std::strcmp(nm, ".git") == 0) continue;
-                  if (skip_hidden) continue;
-                }
-                unsigned char dtype = ent->d_type;
-                if (dtype == DT_UNKNOWN) {
-                  struct stat st{};
-                  if (::fstatat(dfd, nm, &st, AT_SYMLINK_NOFOLLOW) == 0) {
-                    if (S_ISDIR(st.st_mode)) dtype = DT_DIR;
-                    else if (S_ISREG(st.st_mode)) dtype = DT_REG;
-                  }
-                }
-                const size_t slen = std::strlen(nm);
-                const std::string_view name_sv(nm, slen);
-                if (dtype == DT_DIR) {
-                  if (cur_gi && cur_gi->is_ignored(dw.canon, name_sv, true)) continue;
-                  std::string child_rel;
-                  if (!glob_filter.empty()) {
-                    child_rel = join_rel(dw.rel_prefix, nm, slen);
-                    if (glob_filter.should_skip_dir(child_rel, name_sv)) continue;
-                    child_rel.push_back('/');
-                  }
-                  std::string sub;
-                  sub.reserve(dw.prefix.size() + slen + 1);
-                  sub.append(dw.prefix);
-                  sub.append(nm, slen);
-                  sub.push_back('/');
-                  std::string child_canon = use_gitignore ? join_canon(dw.canon, nm, slen) : std::string{};
-                  local_subdirs.push_back({-1, std::move(sub), std::move(child_canon),
-                                           std::move(child_rel), cur_gi, false});
-                } else if (dtype == DT_REG) {
-                  if (cur_gi && cur_gi->is_ignored(dw.canon, name_sv, false)) continue;
-                  if (!glob_filter.empty()) {
-                    std::string entry_rel = join_rel(dw.rel_prefix, nm, slen);
-                    if (!glob_filter.match_file(entry_rel, name_sv)) continue;
-                  }
-                  ++wo.files_listed;
-                  if (fd_sink) {
-                    out_buf.append(dw.prefix);
-                    out_buf.append(nm, slen);
-                    out_buf.push_back('\n');
-                    if (out_buf.size() >= MatchOutput::kFlushThreshold) {
-                      fd_sink->flush_buffer(out_buf);
-                    }
-                  } else if (paths_out) {
-                    std::string full;
-                    full.reserve(dw.prefix.size() + slen);
-                    full.append(dw.prefix);
-                    full.append(nm, slen);
-                    wo.paths.push_back(std::move(full));
-                  }
-                }
-              }
-              ::closedir(d);
-            }
-          }
-
-          if (dirfd >= 0) ::close(dirfd);
+          if (d) ::closedir(d);
+          else if (dirfd >= 0) ::close(dirfd);
         }
 
         if (!local_subdirs.empty()) {
@@ -2566,6 +2677,15 @@ static size_t list_tree(const std::string& root_dir,
       if (fd_sink) out_buf.reserve(MatchOutput::kFlushThreshold);
       std::vector<PosixListWork> local_subdirs;
       local_subdirs.reserve(64);
+      struct RawListEntry {
+        uint32_t name_off;
+        uint32_t name_len;
+        bool is_dir;
+      };
+      std::vector<char> name_pool;
+      name_pool.reserve(4096);
+      std::vector<RawListEntry> raw_entries;
+      raw_entries.reserve(128);
 
       while (true) {
         PosixListWork dw;
@@ -2598,20 +2718,23 @@ static size_t list_tree(const std::string& root_dir,
             }
           }
         }
-        std::shared_ptr<const GitignoreNode> cur_gi = dw.gi;
-        if (raw_dirfd >= 0 && use_gitignore && !dw.is_root) {
-          cur_gi = load_child_gitignore(cur_gi, raw_dirfd, dw.canon);
-        }
         DIR* d = (raw_dirfd >= 0) ? ::fdopendir(raw_dirfd) : nullptr;
         if (!d && raw_dirfd >= 0) ::close(raw_dirfd);
         if (d) {
           const int dirfd = ::dirfd(d);
+          raw_entries.clear();
+          name_pool.clear();
+          uint8_t present_mask = 0;
           struct dirent* ent = nullptr;
           while ((ent = ::readdir(d)) != nullptr) {
             const char* nm = ent->d_name;
+            const size_t slen = std::strlen(nm);
             if (nm[0] == '.') {
+              if (use_gitignore && !dw.is_root) {
+                present_mask |= ignore_file_mask(std::string_view(nm, slen));
+              }
               if (nm[1] == '\0' || (nm[1] == '.' && nm[2] == '\0')) continue;
-              if (std::strcmp(nm, ".git") == 0) continue;
+              if (slen == 4 && std::memcmp(nm, ".git", 4) == 0) continue;
               if (skip_hidden) continue;
             }
             unsigned char dtype = ent->d_type;
@@ -2622,9 +2745,24 @@ static size_t list_tree(const std::string& root_dir,
                 else if (S_ISREG(st.st_mode)) dtype = DT_REG;
               }
             }
-            const size_t slen = std::strlen(nm);
+            if (dtype == DT_DIR || dtype == DT_REG) {
+              const uint32_t off = static_cast<uint32_t>(name_pool.size());
+              name_pool.insert(name_pool.end(), nm, nm + slen);
+              name_pool.push_back('\0');
+              raw_entries.push_back({off, static_cast<uint32_t>(slen), dtype == DT_DIR});
+            }
+          }
+
+          std::shared_ptr<const GitignoreNode> cur_gi = dw.gi;
+          if (use_gitignore && !dw.is_root && present_mask != 0) {
+            cur_gi = load_child_gitignore(cur_gi, dirfd, dw.canon, present_mask);
+          }
+
+          for (const auto& re : raw_entries) {
+            const char* nm = name_pool.data() + re.name_off;
+            const size_t slen = re.name_len;
             const std::string_view name_sv(nm, slen);
-            if (dtype == DT_DIR) {
+            if (re.is_dir) {
               if (cur_gi && cur_gi->is_ignored(dw.canon, name_sv, true)) continue;
               std::string child_rel;
               if (!glob_filter.empty()) {
@@ -2640,7 +2778,7 @@ static size_t list_tree(const std::string& root_dir,
               std::string child_canon = use_gitignore ? join_canon(dw.canon, nm, slen) : std::string{};
               local_subdirs.push_back({std::move(sub), std::move(child_canon),
                                        std::move(child_rel), cur_gi, false});
-            } else if (dtype == DT_REG) {
+            } else {
               if (cur_gi && cur_gi->is_ignored(dw.canon, name_sv, false)) continue;
               if (!glob_filter.empty()) {
                 std::string entry_rel = join_rel(dw.rel_prefix, nm, slen);

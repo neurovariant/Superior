@@ -1,7 +1,10 @@
 cmake_minimum_required(VERSION 3.22)
-project(Superior VERSION 0.2.0 LANGUAGES C CXX)
+project(Superior VERSION 0.3.0 LANGUAGES C CXX)
 
-if(APPLE)
+option(SUP_BUILD_BENCHMARKS "Build optional benchmark binaries (sup-metal on macOS)" OFF)
+option(SUP_BUILD_DAEMON "Build supd multi-version layered HTTP daemon and tests" ON)
+
+if(APPLE AND SUP_BUILD_BENCHMARKS)
   enable_language(OBJCXX)
   set(CMAKE_OBJCXX_STANDARD 23)
   set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
@@ -24,46 +27,31 @@ find_package(Threads REQUIRED)
 set(SUP_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/packages/sup")
 
 # ------------------------------------------------------------------------------
-# 1. sup: Ultra-fast NEON/AVX2 + SPLMIDX2 Adaptive Code Search CLI (Unified Entry)
+# 1. sup: Unified Zero-Dependency CLI (NEON/AVX2 Streaming + AOT SPLMIDX2 Engine)
 # ------------------------------------------------------------------------------
 add_executable(sup
   "${SUP_ROOT}/src/cli/sup.cpp"
-  "${SUP_ROOT}/src/fast/fast_grep.cpp"
-  "${SUP_ROOT}/src/fast/fast_regex.cpp"
-  "${SUP_ROOT}/src/fast/grep_index.cpp"
-  "${SUP_ROOT}/src/fast/path_filter.cpp"
-)
-target_include_directories(sup PRIVATE "${SUP_ROOT}/include")
-target_compile_definitions(sup PRIVATE SUP_VERSION="${PROJECT_VERSION}")
-target_compile_options(sup PRIVATE -O3 -Wall -Wextra -Wno-unused-parameter)
-target_link_libraries(sup PRIVATE Threads::Threads)
-install(TARGETS sup RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
-
-# ------------------------------------------------------------------------------
-# 2. sup-aot: Zero-Dependency AOT Neural-Planned Snapshot Search Engine
-# ------------------------------------------------------------------------------
-add_executable(sup-aot
-  "${SUP_ROOT}/src/cli/sup_aot.cpp"
   "${SUP_ROOT}/src/grep_v2/scan_schedules.cpp"
   "${SUP_ROOT}/src/grep_v2/index_v2.cpp"
   "${SUP_ROOT}/src/grep_v2/aot_policy.cpp"
   "${SUP_ROOT}/src/grep_v2/grep_v2_engine.cpp"
+  "${SUP_ROOT}/src/fast/fast_grep.cpp"
   "${SUP_ROOT}/src/fast/fast_regex.cpp"
   "${SUP_ROOT}/src/fast/fast_kernels.cpp"
   "${SUP_ROOT}/src/fast/grep_index.cpp"
   "${SUP_ROOT}/src/fast/path_filter.cpp"
 )
-target_include_directories(sup-aot PRIVATE "${SUP_ROOT}/include")
-target_compile_definitions(sup-aot PRIVATE
+target_include_directories(sup PRIVATE "${SUP_ROOT}/include")
+target_compile_definitions(sup PRIVATE
   SPLM_GREP_V2_AOT_ONLY=1
   SUP_VERSION="${PROJECT_VERSION}"
 )
-target_compile_options(sup-aot PRIVATE -O3 -Wall -Wextra -Wno-unused-parameter)
-target_link_libraries(sup-aot PRIVATE Threads::Threads)
-install(TARGETS sup-aot RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+target_compile_options(sup PRIVATE -O3 -Wall -Wextra -Wno-unused-parameter)
+target_link_libraries(sup PRIVATE Threads::Threads)
+install(TARGETS sup RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
 
 # ------------------------------------------------------------------------------
-# 3. sup-mcp: Zero-Dependency Native C++23 MCP Server over stdio JSON-RPC 2.0
+# 2. sup-mcp: Zero-Dependency Native C++23 MCP Server over stdio JSON-RPC 2.0
 # ------------------------------------------------------------------------------
 add_executable(sup-mcp
   "${SUP_ROOT}/src/cli/sup_mcp.cpp"
@@ -94,15 +82,15 @@ target_include_directories(sup_agent_tests PRIVATE "${SUP_ROOT}/include")
 target_compile_options(sup_agent_tests PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
 target_link_libraries(sup_agent_tests PRIVATE Threads::Threads)
 add_test(NAME sup_agent_tests
-  COMMAND sup_agent_tests $<TARGET_FILE:sup> $<TARGET_FILE:sup-aot> $<TARGET_FILE:sup-mcp>
+  COMMAND sup_agent_tests $<TARGET_FILE:sup> $<TARGET_FILE:sup-mcp>
 )
 
 # ------------------------------------------------------------------------------
-# 3. sup-metal: Apple Silicon Metal GPU Coalesced SWAR Scanner (macOS only)
+# Optional Benchmark: sup-metal (Apple Silicon Metal GPU Coalesced SWAR Scanner)
 # ------------------------------------------------------------------------------
-if(APPLE)
+if(APPLE AND SUP_BUILD_BENCHMARKS)
   add_executable(sup-metal
-    "${SUP_ROOT}/src/cli/sup_metal.mm"
+    "${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/metal/sup_metal.mm"
   )
   target_compile_definitions(sup-metal PRIVATE SUP_VERSION="${PROJECT_VERSION}")
   target_compile_options(sup-metal PRIVATE -O3 -fobjc-arc -Wall -Wextra -Werror)
@@ -111,9 +99,8 @@ if(APPLE)
 endif()
 
 # ------------------------------------------------------------------------------
-# 4. supd: Multi-Version Layered Git HTTP Search Daemon + Verification Suite
+# 3. supd: Multi-Version Layered Git HTTP Search Daemon + Verification Suite
 # ------------------------------------------------------------------------------
-option(SUP_BUILD_DAEMON "Build supd multi-version layered HTTP daemon and tests" ON)
 if(SUP_BUILD_DAEMON)
   find_package(PkgConfig REQUIRED)
   pkg_check_modules(LIBGIT2 REQUIRED IMPORTED_TARGET libgit2)

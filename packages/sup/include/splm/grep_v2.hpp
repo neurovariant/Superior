@@ -102,6 +102,7 @@ struct GrepMatch {
   std::string line;
   std::vector<std::string> before;
   std::vector<std::string> after;
+  bool line_truncated = false;
 };
 
 struct GrepV2Options {
@@ -122,6 +123,7 @@ struct GrepV2Options {
   // Agent-ready filtering, context & output-budget controls
   std::vector<std::string> globs;         // -g / --glob (repeatable)
   std::vector<std::string> path_prefixes; // optional indexed path prefix filters
+  std::vector<std::string> excluded_paths; // optional sorted relative paths to skip in indexed search
   std::string strip_root;                 // optional root prefix for glob matching on indexed paths
   bool word_regexp = false;               // -w / --word-regexp
   uint32_t before_context = 0;            // -B / --before-context
@@ -129,6 +131,7 @@ struct GrepV2Options {
   size_t max_count = 0;                   // -m / --max-count (max matching lines per file; 0 = unlimited)
   size_t max_emitted_per_file = 0;        // cap emitted matches per file while still counting all matches (0 = unlimited)
   size_t max_matches = 0;                 // --max-matches (max total matching lines returned; 0 = unlimited)
+  size_t max_retained_matches = 0;        // bound retained GrepMatch structs to deterministic top-K while keeping exact counts (0 = unlimited)
   size_t max_line_chars = 0;              // --max-line-chars (truncate line text at N bytes + "..."; 0 = unlimited)
   bool collect_file_counts = false;       // populate GrepV2Stats::file_counts for --per-file / --json / MCP
 

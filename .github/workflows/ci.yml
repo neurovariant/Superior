@@ -30,11 +30,7 @@ jobs:
         run: |
           uname -m
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-          if [ "$(uname -s)" = "Darwin" ]; then
-            cmake --build build --target sup sup-aot sup-mcp sup-metal supd sup_agent_tests sup_server_tests -j2
-          else
-            cmake --build build --target sup sup-aot sup-mcp supd sup_agent_tests sup_server_tests -j2
-          fi
+          cmake --build build --target sup sup-mcp supd sup_agent_tests sup_server_tests -j2
           ./build/sup --help
           ./build/sup mcp --version
           ctest --test-dir build --output-on-failure
@@ -46,7 +42,7 @@ jobs:
         run: |
           cmake -S . -B san -DCMAKE_CXX_COMPILER=g++ \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"
-          cmake --build san --target sup sup-aot sup-mcp sup_agent_tests sup_server_tests -j2
+          cmake --build san --target sup sup-mcp sup_agent_tests sup_server_tests -j2
           ctest --test-dir san -R '^sup_agent_tests$' --output-on-failure
           san/sup_server_tests --test-case-exclude="*Scale 50k*"
       - name: Docker health and shutdown

@@ -111,7 +111,7 @@ main() {
 
   mkdir -p "$SUP_INSTALL_DIR"
   installed=""
-  for bin in sup sup-aot sup-mcp sup-metal; do
+  for bin in sup sup-mcp; do
     if [ -f "${bin_src}/${bin}" ]; then
       cp "${bin_src}/${bin}" "${SUP_INSTALL_DIR}/${bin}"
       chmod 0755 "${SUP_INSTALL_DIR}/${bin}"
@@ -121,6 +121,9 @@ main() {
 
   info "Installed${installed} into ${SUP_INSTALL_DIR}"
   info "Note: supd (HTTP search daemon) is distributed via Docker, Homebrew, or source build."
+  if [ -e "${SUP_INSTALL_DIR}/sup-aot" ] || [ -e "${SUP_INSTALL_DIR}/sup-metal" ]; then
+    info "Note: legacy 'sup-aot' / 'sup-metal' found in ${SUP_INSTALL_DIR}; in v0.3.0 AOT indexing is unified into 'sup' and 'sup-metal' moved to benchmarks/metal/ (you may remove old binaries)."
+  fi
   "${SUP_INSTALL_DIR}/sup" --version
 
   case ":${PATH:-}:" in

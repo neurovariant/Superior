@@ -1,17 +1,20 @@
 // sup-mcp (Superior): Native Zero-Dependency C++23 MCP Server over stdio JSON-RPC 2.0.
 // Built for AI Coding Agents (Claude Code, Cursor, Antigravity, Codex):
-//   - Warm auto-managed SPLMIDX2 --snapshot index in memory (microsecond queries)
-//   - Automatic stat()-based freshness detection (zero silent staleness on edits/creates/deletes/.gitignore)
-//   - Hierarchical .gitignore + glob filtering + strict workspace path-traversal sandbox
+//   - Safe default single-root sandbox on CWD, multi-root allowlist, or explicit --allow-any global mode
+//   - Warm auto-managed SPLMIDX2 --snapshot indexes + incremental dirty-file overlay (sub-ms on small/medium repos; throttled metadata sync on huge trees)
+//   - Token-compact grouped-by-file JSON responses (files: [{path, count, matches}])
+//   - Unified ignore stack + glob filtering + strict per-workspace path-traversal sandbox
 //   - 4 tools: sup_search, sup_search_batch, sup_files, sup_index_status
 //   - Zero third-party runtime/build dependencies; logs strictly to stderr, JSON-RPC on stdout
 
 #include "splm/grep_v2.hpp"
 #include "splm/fast/mini_json.hpp"
 #include "splm/fast/path_filter.hpp"
+#include "../fast/fast_regex.hpp"
 
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <climits>
 #include <csignal>
@@ -22,14 +25,18 @@
 #include <fcntl.h>
 #include <filesystem>
 #include <iostream>
+#include <list>
 #include <memory>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <sys/stat.h>
+#include <tuple>
 #include <unistd.h>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -48,32 +55,46 @@ using splm::json::Value;
 using namespace splm::grep_v2;
 
 // ============================================================================
-// Private 0700 mkdtemp directory + 100% async-signal-safe cleanup state
+// Private 0700 mkdtemp root + 100% async-signal-safe multi-workspace cleanup
 // ============================================================================
+constexpr size_t kMaxWorkspaceSlots = 32;
+constexpr size_t kDefaultMaxWorkspaces = 8;
+
 static char g_tmp_dir[PATH_MAX] = {};
 static std::atomic<bool> g_tmp_ready{false};
-static std::atomic<uint64_t> g_snap_gen{0};
+static std::atomic<uint64_t> g_slot_gen[kMaxWorkspaceSlots];
+static std::atomic<uint64_t> g_slot_active_gen[kMaxWorkspaceSlots];
+static std::atomic<bool> g_slot_active[kMaxWorkspaceSlots];
 
-size_t format_snap_path_signal_safe(char* dst, size_t cap, uint64_t gen) noexcept {
-  size_t dlen = 0;
-  while (dlen < PATH_MAX && g_tmp_dir[dlen] != '\0') ++dlen;
-  // "/s_" + up to 20 digits + ".idx" + '\0' = 28 bytes
-  if (dlen == 0 || dlen + 28 >= cap) return 0;
-
-  std::memcpy(dst, g_tmp_dir, dlen);
-  size_t pos = dlen;
-  dst[pos++] = '/';
-  dst[pos++] = 's';
-  dst[pos++] = '_';
-
+size_t append_u64_signal_safe(char* dst, size_t pos, size_t cap, uint64_t v) noexcept {
   char digits[24];
   size_t nd = 0;
-  uint64_t v = gen;
   do {
     digits[nd++] = static_cast<char>('0' + (v % 10u));
     v /= 10u;
   } while (v > 0);
+  if (pos + nd >= cap) return 0;
   while (nd > 0) dst[pos++] = digits[--nd];
+  return pos;
+}
+
+size_t format_slot_snap_path_signal_safe(char* dst, size_t cap,
+                                         size_t slot, uint64_t gen) noexcept {
+  size_t dlen = 0;
+  while (dlen < PATH_MAX && g_tmp_dir[dlen] != '\0') ++dlen;
+  // "/w" + <=20 digits + "_s" + <=20 digits + ".idx" + '\0' = <=49 bytes
+  if (dlen == 0 || dlen + 52 >= cap) return 0;
+
+  std::memcpy(dst, g_tmp_dir, dlen);
+  size_t pos = dlen;
+  dst[pos++] = '/';
+  dst[pos++] = 'w';
+  pos = append_u64_signal_safe(dst, pos, cap, static_cast<uint64_t>(slot));
+  if (pos == 0 || pos + 2 >= cap) return 0;
+  dst[pos++] = '_';
+  dst[pos++] = 's';
+  pos = append_u64_signal_safe(dst, pos, cap, gen);
+  if (pos == 0 || pos + 5 >= cap) return 0;
 
   dst[pos++] = '.';
   dst[pos++] = 'i';
@@ -85,14 +106,24 @@ size_t format_snap_path_signal_safe(char* dst, size_t cap, uint64_t gen) noexcep
 
 void cleanup_temp_dir_signal_safe() noexcept {
   if (!g_tmp_ready.load(std::memory_order_acquire)) return;
-  const uint64_t gen = g_snap_gen.load(std::memory_order_acquire);
   char buf[PATH_MAX];
-  if (gen > 0) {
-    if (format_snap_path_signal_safe(buf, sizeof(buf), gen) > 0) {
-      ::unlink(buf);
+  for (size_t slot = 0; slot < kMaxWorkspaceSlots; ++slot) {
+    if (!g_slot_active[slot].load(std::memory_order_acquire)) continue;
+    const uint64_t gen = g_slot_gen[slot].load(std::memory_order_acquire);
+    const uint64_t active_gen = g_slot_active_gen[slot].load(std::memory_order_acquire);
+    if (gen > 0) {
+      if (format_slot_snap_path_signal_safe(buf, sizeof(buf), slot, gen) > 0) {
+        ::unlink(buf);
+      }
+      if (gen > 1 &&
+          format_slot_snap_path_signal_safe(buf, sizeof(buf), slot, gen - 1) > 0) {
+        ::unlink(buf);
+      }
     }
-    if (gen > 1 && format_snap_path_signal_safe(buf, sizeof(buf), gen - 1) > 0) {
-      ::unlink(buf);
+    if (active_gen > 0 && active_gen != gen && (gen <= 1 || active_gen != gen - 1)) {
+      if (format_slot_snap_path_signal_safe(buf, sizeof(buf), slot, active_gen) > 0) {
+        ::unlink(buf);
+      }
     }
   }
   ::rmdir(g_tmp_dir);
@@ -124,7 +155,6 @@ void init_private_temp_dir() {
     g_tmp_dir[0] = '\0';
     throw std::runtime_error("Failed to create private temporary directory via mkdtemp()");
   }
-  // Ensure strict 0700 permissions
   ::chmod(g_tmp_dir, 0700);
   g_tmp_ready.store(true, std::memory_order_release);
 }
@@ -139,19 +169,58 @@ inline int64_t stat_mtime_ns(const struct stat& st) noexcept {
 #endif
 }
 
-void usage(const char* argv0) {
-  std::fprintf(stderr,
-               "sup-mcp (Superior %s) - Native Zero-Dependency MCP Server for AI Coding Agents\n"
-               "Usage:\n"
-               "  %s [workspace_root]\n"
-               "  %s -V, --version\n"
-               "  %s -h, --help\n"
-               "\nProtocol: MCP over stdio JSON-RPC 2.0 (newline-delimited JSON).\n"
-               "Tools: sup_search, sup_search_batch, sup_files, sup_index_status\n",
-               SUP_VERSION, argv0, argv0, argv0);
+inline bool is_path_within(std::string_view candidate, std::string_view root) noexcept {
+  if (candidate == root) return true;
+  if (root == "/") return !candidate.empty() && candidate[0] == '/';
+  return candidate.size() > root.size() &&
+         candidate[root.size()] == '/' &&
+         candidate.compare(0, root.size(), root) == 0;
 }
 
-// Helper: make JSON Schema property helpers
+std::string canonicalize_existing_directory(const std::string& raw, const char* label) {
+  if (raw.find('\0') != std::string::npos) {
+    throw std::invalid_argument(std::string(label) + " contains NUL byte");
+  }
+  int fd = ::open(raw.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (fd < 0) {
+    throw std::invalid_argument(
+        std::string(label) + " does not exist or is not a readable directory: " + raw);
+  }
+  ::close(fd);
+
+  std::error_code ec;
+  std::filesystem::path p(raw);
+  auto canon = std::filesystem::weakly_canonical(p, ec);
+  if (ec) {
+    throw std::invalid_argument(
+        std::string(label) + " could not be canonicalized: " + raw + " (" + ec.message() + ")");
+  }
+  std::string out = canon.string();
+  while (out.size() > 1 && out.back() == '/') out.pop_back();
+  return out;
+}
+
+void usage(const char* argv0) {
+  std::fprintf(
+      stderr,
+      "sup-mcp (Superior %s) - Native Zero-Dependency Multi-Workspace MCP Server\n"
+      "Usage:\n"
+      "  %s                                      Single-root sandbox on current directory ('.')\n"
+      "  %s <root>                               Single-root sandbox mode (restricted to <root>)\n"
+      "  %s <root1> <root2> [...]                Multi-root sandbox mode (restricted to listed roots)\n"
+      "  %s --allow-root <dir> [--allow-root ..] Multi-root sandbox mode (repeatable)\n"
+      "  %s --allow-any [default_root]           Explicit global developer mode (any readable workspace allowed)\n"
+      "  %s -V, --version\n"
+      "  %s -h, --help\n"
+      "\nOptions:\n"
+      "  --allow-root <dir>        Add an allowed workspace root (repeatable; first root is default)\n"
+      "  --allow-any               Explicitly allow any readable directory via tool 'workspace' parameter\n"
+      "  --max-workspaces <N>      Max warm cached workspaces in LRU cache (1..32, default 8)\n"
+      "\nProtocol: MCP over stdio JSON-RPC 2.0 (newline-delimited JSON).\n"
+      "Tools: sup_search, sup_search_batch, sup_files, sup_index_status\n",
+      SUP_VERSION, argv0, argv0, argv0, argv0, argv0, argv0, argv0);
+}
+
 Value schema_prop(const char* type, const char* desc) {
   Value p = Value::object();
   p.set("type", type);
@@ -188,6 +257,16 @@ int64_t parse_strict_int_param(const Value& args, const char* name,
   return val;
 }
 
+std::optional<std::string_view> extract_optional_workspace(const Value& args) {
+  const Value* v = args.get("workspace");
+  if (!v) return std::nullopt;
+  if (!v->is_string()) {
+    throw std::invalid_argument("'workspace' must be a string");
+  }
+  if (v->as_string().empty()) return std::nullopt;
+  return std::string_view(v->as_string());
+}
+
 Value build_tools_list() {
   Value tools = Value::array();
 
@@ -196,12 +275,18 @@ Value build_tools_list() {
     Value t = Value::object();
     t.set("name", "sup_search");
     t.set("description",
-          "Search code across the workspace using Superior's warm AOT trigram snapshot or live NEON/AVX2 scanner. "
-          "Respects .gitignore by default, automatically refreshes on file edits, and returns deterministic sorted matches with pagination.");
+          "Search code across a workspace using Superior's warm AOT trigram snapshot with an incremental dirty-file overlay "
+          "(instant edits/creates/deletes without full reindexing) or live NEON/AVX2 scanner. "
+          "Respects global gitignore, worktree/submodule info/exclude, .gitignore, .ignore, .rgignore, and .supignore by default. "
+          "Returns token-compact grouped-by-file JSON: files: [{path, count, matches: [{line, text, before?, after?}]}] "
+          "sorted deterministically by (path, line) with offset/next_offset pagination.");
 
     Value schema = Value::object();
     schema.set("type", "object");
     Value props = Value::object();
+    props.set("workspace", schema_prop(
+        "string",
+        "Optional workspace directory path (defaults to server default root; must stay within allowed roots if sandboxed)."));
     props.set("pattern", schema_prop("string", "Search pattern (literal by default; regex if regex=true or pcre=true)."));
     props.set("path", schema_prop("string", "Optional relative file or directory path within the workspace."));
     props.set("paths", schema_string_array_prop("Optional list of relative file or directory paths within the workspace."));
@@ -217,7 +302,7 @@ Value build_tools_list() {
     props.set("max_line_chars", schema_prop("integer", "Truncate emitted line text at N bytes with '...' (40..2000, default 300)."));
     props.set("offset", schema_prop("integer", "Pagination offset into deterministic sorted matches (0..100000, default 0)."));
     props.set("mode", schema_prop("string", "Search mode: 'auto' (default), 'indexed', or 'live'."));
-    props.set("include_ignored", schema_prop("boolean", "Include .gitignore-ignored and hidden files (default false; requires mode 'auto' or 'live')."));
+    props.set("include_ignored", schema_prop("boolean", "Include ignored and hidden files (default false; requires mode 'auto' or 'live')."));
     schema.set("properties", std::move(props));
     Value req = Value::array();
     req.push("pattern");
@@ -231,14 +316,16 @@ Value build_tools_list() {
     Value t = Value::object();
     t.set("name", "sup_search_batch");
     t.set("description",
-          "Run 1..25 search queries in a single round-trip against the warm in-memory snapshot session. "
-          "Per-query errors are returned inline without failing sibling queries.");
+          "Run 1..25 search queries in a single round-trip against warm in-memory snapshot sessions + incremental dirty-file overlays, "
+          "optionally spanning multiple workspaces. Each query returns token-compact grouped-by-file results "
+          "(files: [{path, count, matches: [{line, text, before?, after?}]}]); per-query errors are returned inline without failing sibling queries.");
 
     Value schema = Value::object();
     schema.set("type", "object");
     Value props = Value::object();
 
     Value qprops = Value::object();
+    qprops.set("workspace", schema_prop("string", "Optional workspace override for this query (overrides top-level workspace)."));
     qprops.set("pattern", schema_prop("string", "Search pattern."));
     qprops.set("case_insensitive", schema_prop("boolean", "Case-insensitive search."));
     qprops.set("regex", schema_prop("boolean", "Regular expression mode."));
@@ -253,6 +340,7 @@ Value build_tools_list() {
     qprops.set("max_per_file", schema_prop("integer", "Max results per file for this query (1..200, default 5)."));
     qprops.set("offset", schema_prop("integer", "Pagination offset (0..100000, default 0)."));
     qprops.set("include_ignored", schema_prop("boolean", "Include ignored files (default false)."));
+    qprops.set("mode", schema_prop("string", "Per-query search mode override: 'auto', 'indexed', or 'live'."));
 
     Value qitem = Value::object();
     qitem.set("type", "object");
@@ -267,6 +355,9 @@ Value build_tools_list() {
     queries_prop.set("maxItems", 25);
     queries_prop.set("items", std::move(qitem));
     queries_prop.set("description", "Array of 1..25 search query objects.");
+    props.set("workspace", schema_prop(
+        "string",
+        "Optional default workspace for queries in this batch (can be overridden per query)."));
     props.set("queries", std::move(queries_prop));
     props.set("max_line_chars", schema_prop("integer", "Shared line truncation limit (40..2000, default 300)."));
     props.set("mode", schema_prop("string", "Shared search mode: 'auto' (default), 'indexed', or 'live'."));
@@ -283,15 +374,18 @@ Value build_tools_list() {
     Value t = Value::object();
     t.set("name", "sup_files");
     t.set("description",
-          "List workspace files respecting .gitignore and optional glob/path filters.");
+          "List workspace files respecting ignore rules (.gitignore, .ignore, .rgignore, .supignore, global gitignore, info/exclude) and optional glob/path filters.");
     Value schema = Value::object();
     schema.set("type", "object");
     Value props = Value::object();
+    props.set("workspace", schema_prop(
+        "string",
+        "Optional workspace directory path (defaults to server default root; must stay within allowed roots if sandboxed)."));
     props.set("path", schema_prop("string", "Optional relative directory or file path within the workspace."));
     props.set("glob", schema_prop("string", "Optional include/exclude glob."));
     props.set("globs", schema_string_array_prop("Optional list of include/exclude globs."));
     props.set("max_files", schema_prop("integer", "Maximum files to return (1..5000, default 200)."));
-    props.set("include_ignored", schema_prop("boolean", "Include .gitignore-ignored and hidden files (default false)."));
+    props.set("include_ignored", schema_prop("boolean", "Include ignored and hidden files (default false)."));
     schema.set("properties", std::move(props));
     t.set("inputSchema", std::move(schema));
     tools.push(std::move(t));
@@ -302,11 +396,18 @@ Value build_tools_list() {
     Value t = Value::object();
     t.set("name", "sup_index_status");
     t.set("description",
-          "Report status and freshness of the warm in-memory SPLMIDX2 snapshot index, optionally triggering a rebuild.");
+          "Report status, freshness, rebuild_count, and incremental overlay counts "
+          "(overlay_dirty_files, overlay_created_files, overlay_deleted_files) of a workspace's warm in-memory SPLMIDX2 snapshot index, "
+          "plus workspace/workspace_root, default_root, sandbox_mode ['global'|'single_root'|'multi_root'], "
+          "allowed_roots [empty in global mode], and all currently cached_workspaces. "
+          "Read-only unless rebuild=true (does not populate or evict the LRU cache when read-only).");
     Value schema = Value::object();
     schema.set("type", "object");
     Value props = Value::object();
-    props.set("rebuild", schema_prop("boolean", "Force rebuild of the warm workspace snapshot index (default false)."));
+    props.set("workspace", schema_prop(
+        "string",
+        "Optional workspace directory path (defaults to server default root; must stay within allowed roots if sandboxed)."));
+    props.set("rebuild", schema_prop("boolean", "Force build/rebuild of the target workspace snapshot index (default false)."));
     schema.set("properties", std::move(props));
     t.set("inputSchema", std::move(schema));
     tools.push(std::move(t));
@@ -343,20 +444,32 @@ std::vector<ResolvedPath> deduplicate_resolved_paths(std::vector<ResolvedPath> t
     return a.idx < b.idx;
   });
 
-  auto is_same_or_child = [](const std::string& child, const std::string& parent) noexcept {
-    if (child == parent) return true;
-    if (parent == "/") return !child.empty() && child[0] == '/';
-    return child.size() > parent.size() &&
-           child[parent.size()] == '/' &&
-           child.compare(0, parent.size(), parent) == 0;
+  auto has_kept_ancestor = [](const std::string& p,
+                              const std::unordered_set<std::string>& kept_set) -> bool {
+    if (kept_set.contains(p)) return true;
+    if (kept_set.contains("/")) return !p.empty() && p[0] == '/';
+    size_t pos = p.size();
+    while (pos > 0) {
+      pos = p.rfind('/', pos - 1);
+      if (pos == std::string::npos) break;
+      if (pos == 0) {
+        if (kept_set.contains("/")) return true;
+        break;
+      }
+      if (kept_set.contains(p.substr(0, pos))) return true;
+    }
+    return false;
   };
 
   std::vector<Item> kept;
   kept.reserve(items.size());
+  std::unordered_set<std::string> kept_set;
+  kept_set.reserve(items.size());
   for (auto& it : items) {
-    if (!kept.empty() && is_same_or_child(it.rp.abs_path, kept.back().rp.abs_path)) {
+    if (has_kept_ancestor(it.rp.abs_path, kept_set)) {
       continue;
     }
+    kept_set.insert(it.rp.abs_path);
     kept.push_back(std::move(it));
   }
   std::sort(kept.begin(), kept.end(), [](const Item& a, const Item& b) {
@@ -369,35 +482,353 @@ std::vector<ResolvedPath> deduplicate_resolved_paths(std::vector<ResolvedPath> t
   return out;
 }
 
+constexpr size_t kOverlayCompactThreshold = 256;
+
+inline bool path_matches_prefix(std::string_view rel, std::string_view prefix) noexcept {
+  if (prefix.empty()) return true;
+  if (rel == prefix) return true;
+  return rel.size() > prefix.size() &&
+         rel[prefix.size()] == '/' &&
+         rel.compare(0, prefix.size(), prefix) == 0;
+}
+
+inline bool path_matches_targets(std::string_view rel,
+                                 const std::vector<ResolvedPath>& targets) noexcept {
+  if (targets.empty()) return true;
+  for (const auto& tp : targets) {
+    if (path_matches_prefix(rel, tp.rel_path)) return true;
+  }
+  return false;
+}
+
+inline std::string join_path_segment(const std::string& base, std::string_view seg) {
+  std::string out;
+  out.reserve(base.size() + 1 + seg.size());
+  out.append(base);
+  if (!out.empty() && out.back() != '/') out.push_back('/');
+  out.append(seg);
+  return out;
+}
+
+inline std::string join_rel_segment(const std::string& rel_base, std::string_view seg) {
+  if (rel_base.empty()) return std::string(seg);
+  std::string out;
+  out.reserve(rel_base.size() + 1 + seg.size());
+  out.append(rel_base);
+  out.push_back('/');
+  out.append(seg);
+  return out;
+}
+
 struct StatStamp {
   std::string abs_path;
+  std::string rel_path;  // relative to workspace_root_ (empty for external ignore files/dirs)
   int64_t mtime_ns = 0;
   int64_t size = 0;  // -1 for directories
+  ino_t ino = 0;
+  bool follow_symlinks = false;
+  bool existed = true;
+};
+
+struct DirStamp {
+  std::string abs_path;
+  std::string rel_path;  // "" for workspace_root_
+  std::string canon;     // canonical dir path for GitignoreNode::is_ignored()
+  int64_t mtime_ns = 0;
+  ino_t ino = 0;
+  std::shared_ptr<const splm::fast::GitignoreNode> gi;
+  bool is_root = false;
 };
 
 struct FreshnessState {
-  std::vector<StatStamp> dirs;
+  std::vector<DirStamp> dirs;
+  std::unordered_set<std::string> dir_set;
+  std::vector<StatStamp> watched_ignore_dirs;
   std::vector<StatStamp> ignore_files;
+  std::unordered_set<std::string> ignore_file_set;
   std::vector<StatStamp> files;
+  std::unordered_set<std::string> file_set;
 
   size_t total_entries() const noexcept {
-    return dirs.size() + ignore_files.size() + files.size();
+    return dirs.size() + watched_ignore_dirs.size() + ignore_files.size() + files.size();
   }
 };
 
+struct ValidatedSearchArgs {
+  std::string pattern;
+  bool case_insensitive = false;
+  bool regex = false;
+  bool pcre = false;
+  bool word = false;
+  int64_t context_lines = 0;
+  int64_t max_results = 50;
+  int64_t max_per_file = 10;
+  int64_t max_line_chars = 300;
+  int64_t offset = 0;
+  bool include_ignored = false;
+  std::string mode;
+  bool use_indexed = true;
+  std::vector<std::string> raw_paths;
+  std::vector<std::string> globs;
+};
+
+ValidatedSearchArgs validate_search_query_args(const Value& args,
+                                               int64_t default_max_results,
+                                               int64_t default_max_per_file,
+                                               int64_t default_max_line_chars,
+                                               const std::string& default_mode) {
+  ValidatedSearchArgs out;
+  const Value* pat_v = args.get("pattern");
+  if (!pat_v || !pat_v->is_string() || pat_v->as_string().empty()) {
+    throw std::invalid_argument("'pattern' is required and must be a non-empty string");
+  }
+  out.pattern = pat_v->as_string();
+
+  if (const Value* v = args.get("case_insensitive")) {
+    if (!v->is_bool()) throw std::invalid_argument("'case_insensitive' must be a boolean");
+    out.case_insensitive = v->as_bool();
+  }
+  if (const Value* v = args.get("regex")) {
+    if (!v->is_bool()) throw std::invalid_argument("'regex' must be a boolean");
+    out.regex = v->as_bool();
+  }
+  if (const Value* v = args.get("pcre")) {
+    if (!v->is_bool()) throw std::invalid_argument("'pcre' must be a boolean");
+    out.pcre = v->as_bool();
+    if (out.pcre) out.regex = true;
+  }
+  if (const Value* v = args.get("word")) {
+    if (!v->is_bool()) throw std::invalid_argument("'word' must be a boolean");
+    out.word = v->as_bool();
+  }
+  if (!out.regex && out.pattern.find('\n') != std::string::npos) {
+    throw std::invalid_argument("Literal pattern must not contain newline characters");
+  }
+
+  out.context_lines = parse_strict_int_param(args, "context_lines", 0, 0, 20);
+  out.max_results = parse_strict_int_param(args, "max_results", default_max_results, 1, 500);
+  out.max_per_file = parse_strict_int_param(args, "max_per_file", default_max_per_file, 1, 200);
+  out.max_line_chars = parse_strict_int_param(args, "max_line_chars", default_max_line_chars, 40, 2000);
+  out.offset = parse_strict_int_param(args, "offset", 0, 0, 100000);
+
+  if (const Value* v = args.get("include_ignored")) {
+    if (!v->is_bool()) throw std::invalid_argument("'include_ignored' must be a boolean");
+    out.include_ignored = v->as_bool();
+  }
+
+  out.mode = default_mode;
+  if (const Value* v = args.get("mode")) {
+    if (!v->is_string()) throw std::invalid_argument("'mode' must be a string");
+    out.mode = v->as_string();
+  }
+  if (out.mode != "auto" && out.mode != "indexed" && out.mode != "live") {
+    throw std::invalid_argument("'mode' must be one of 'auto', 'indexed', or 'live'");
+  }
+  if (out.mode == "indexed" && out.include_ignored) {
+    throw std::invalid_argument(
+        "mode='indexed' cannot be combined with include_ignored=true; "
+        "use mode='live' or mode='auto' when include_ignored is true");
+  }
+  out.use_indexed = (out.mode == "indexed") || (out.mode == "auto" && !out.include_ignored);
+
+  if (const Value* v = args.get("path")) {
+    if (!v->is_string()) throw std::invalid_argument("'path' must be a string");
+    if (!v->as_string().empty()) out.raw_paths.push_back(v->as_string());
+  }
+  if (const Value* v = args.get("paths")) {
+    if (!v->is_array()) throw std::invalid_argument("'paths' must be an array of strings");
+    for (const auto& elem : v->as_array()) {
+      if (!elem.is_string()) throw std::invalid_argument("'paths' elements must be strings");
+      if (!elem.as_string().empty()) out.raw_paths.push_back(elem.as_string());
+    }
+  }
+
+  if (const Value* v = args.get("glob")) {
+    if (!v->is_string()) throw std::invalid_argument("'glob' must be a string");
+    if (!v->as_string().empty()) out.globs.push_back(v->as_string());
+  }
+  if (const Value* v = args.get("globs")) {
+    if (!v->is_array()) throw std::invalid_argument("'globs' must be an array of strings");
+    for (const auto& elem : v->as_array()) {
+      if (!elem.is_string()) throw std::invalid_argument("'globs' elements must be strings");
+      if (!elem.as_string().empty()) out.globs.push_back(elem.as_string());
+    }
+  }
+
+  // Validate regex / PCRE2 syntax eagerly BEFORE LRU workspace admission or eviction.
+  if (out.regex) {
+    const std::string rx_pat = out.word
+        ? (out.pcre ? ("\\b(?:" + out.pattern + ")\\b")
+                    : ("(?:^|[^A-Za-z0-9_])(?:" + out.pattern + ")(?:$|[^A-Za-z0-9_])"))
+        : out.pattern;
+    splm::fast::detail::Regex validate_rx(rx_pat, out.case_insensitive, out.pcre);
+    (void)validate_rx;
+  }
+
+  return out;
+}
+
+struct ValidatedFilesArgs {
+  std::string raw_path;
+  std::vector<std::string> globs;
+  int64_t max_files = 200;
+  bool include_ignored = false;
+};
+
+ValidatedFilesArgs validate_files_args(const Value& args) {
+  ValidatedFilesArgs out;
+  if (const Value* v = args.get("path")) {
+    if (!v->is_string()) throw std::invalid_argument("'path' must be a string");
+    out.raw_path = v->as_string();
+  }
+  if (const Value* v = args.get("glob")) {
+    if (!v->is_string()) throw std::invalid_argument("'glob' must be a string");
+    if (!v->as_string().empty()) out.globs.push_back(v->as_string());
+  }
+  if (const Value* v = args.get("globs")) {
+    if (!v->is_array()) throw std::invalid_argument("'globs' must be an array of strings");
+    for (const auto& elem : v->as_array()) {
+      if (!elem.is_string()) throw std::invalid_argument("'globs' elements must be strings");
+      if (!elem.as_string().empty()) out.globs.push_back(elem.as_string());
+    }
+  }
+  out.max_files = parse_strict_int_param(args, "max_files", 200, 1, 5000);
+  if (const Value* v = args.get("include_ignored")) {
+    if (!v->is_bool()) throw std::invalid_argument("'include_ignored' must be a boolean");
+    out.include_ignored = v->as_bool();
+  }
+  return out;
+}
+
+std::string to_relative_path_for_root(const std::string& workspace_root, std::string_view path) {
+  if (workspace_root == "/") {
+    if (!path.empty() && path[0] == '/') return std::string(path.substr(1));
+    return std::string(path);
+  }
+  if (path.size() > workspace_root.size() &&
+      path[workspace_root.size()] == '/' &&
+      path.compare(0, workspace_root.size(), workspace_root) == 0) {
+    return std::string(path.substr(workspace_root.size() + 1));
+  }
+  return std::string(path);
+}
+
+Value build_files_response(const std::string& workspace_root,
+                           std::vector<std::string> files,
+                           int64_t max_files,
+                           double elapsed_us) {
+  std::sort(files.begin(), files.end());
+  files.erase(std::unique(files.begin(), files.end()), files.end());
+  const size_t total_files = files.size();
+  const bool truncated = total_files > static_cast<size_t>(max_files);
+  if (truncated) files.resize(static_cast<size_t>(max_files));
+
+  Value res = Value::object();
+  res.set("workspace", workspace_root);
+  res.set("total_files", total_files);
+  res.set("returned_files", files.size());
+  res.set("truncated", truncated);
+  res.set("elapsed_us", elapsed_us);
+  Value farr = Value::array();
+  for (const auto& f : files) farr.push(f);
+  res.set("files", std::move(farr));
+  return res;
+}
+
+Value run_streaming_files_for_root(const std::string& workspace_root,
+                                   const ValidatedFilesArgs& vf,
+                                   const ResolvedPath& target,
+                                   Clock::time_point t0) {
+  GrepV2Options lopts;
+  lopts.globs = vf.globs;
+  lopts.strip_root = workspace_root;
+  lopts.no_ignore = vf.include_ignored;
+  lopts.skip_hidden = !vf.include_ignored;
+  std::vector<std::string> abs_files;
+  list_files_v2_streaming(target.abs_path, lopts, -1, &abs_files);
+  std::vector<std::string> files;
+  files.reserve(abs_files.size());
+  for (const auto& af : abs_files) {
+    files.push_back(to_relative_path_for_root(workspace_root, af));
+  }
+  const double elapsed_us = std::chrono::duration<double, std::micro>(Clock::now() - t0).count();
+  return build_files_response(workspace_root, std::move(files), vf.max_files, elapsed_us);
+}
+
+ResolvedPath resolve_workspace_path_for_root(const std::string& workspace_root, std::string_view raw) {
+  if (raw.empty() || raw == ".") {
+    return {workspace_root, ""};
+  }
+  if (raw.find('\0') != std::string_view::npos) {
+    throw std::invalid_argument("Invalid path containing NUL byte");
+  }
+
+  std::filesystem::path input(raw);
+  std::filesystem::path combined = input.is_absolute()
+      ? input
+      : (std::filesystem::path(workspace_root) / input);
+
+  std::error_code ec;
+  std::filesystem::path canon = std::filesystem::weakly_canonical(combined, ec);
+  if (ec) {
+    throw std::invalid_argument("Invalid path: " + std::string(raw));
+  }
+  std::string abs_str = canon.string();
+  while (abs_str.size() > 1 && abs_str.back() == '/') abs_str.pop_back();
+
+  if (!is_path_within(abs_str, workspace_root)) {
+    throw std::invalid_argument("Path escapes workspace root: " + std::string(raw));
+  }
+  if (!std::filesystem::exists(canon, ec)) {
+    throw std::invalid_argument("Path does not exist: " + std::string(raw));
+  }
+
+  std::string rel;
+  if (abs_str != workspace_root) {
+    rel = (workspace_root == "/")
+        ? abs_str.substr(1)
+        : abs_str.substr(workspace_root.size() + 1);
+  }
+  return {std::move(abs_str), std::move(rel)};
+}
+
+std::vector<ResolvedPath> resolve_search_targets(const std::string& workspace_root,
+                                                 const std::vector<std::string>& raw_paths) {
+  std::vector<ResolvedPath> targets;
+  targets.reserve(raw_paths.size());
+  for (const auto& rp : raw_paths) {
+    targets.push_back(resolve_workspace_path_for_root(workspace_root, rp));
+  }
+  return deduplicate_resolved_paths(std::move(targets));
+}
+
+Value build_uncached_status_summary(const std::string& workspace_root) {
+  Value res = Value::object();
+  res.set("workspace_root", workspace_root);
+  res.set("workspace", workspace_root);
+  res.set("indexed", false);
+  res.set("stale", false);
+  res.set("index_age_ms", static_cast<int64_t>(0));
+  res.set("files_indexed", static_cast<size_t>(0));
+  res.set("bytes_indexed", static_cast<size_t>(0));
+  res.set("index_bytes", static_cast<size_t>(0));
+  res.set("build_ms", 0.0);
+  res.set("rebuild_count", static_cast<size_t>(0));
+  res.set("overlay_dirty_files", static_cast<size_t>(0));
+  res.set("overlay_created_files", static_cast<size_t>(0));
+  res.set("overlay_deleted_files", static_cast<size_t>(0));
+  return res;
+}
+
+// ============================================================================
+// WorkspaceEngine: Pure single-workspace snapshot & search unit owning 1 slot
+// ============================================================================
 class WorkspaceEngine {
  public:
-  explicit WorkspaceEngine(const std::string& root) {
-    std::error_code ec;
-    std::filesystem::path p(root);
-    if (!std::filesystem::exists(p, ec) || !std::filesystem::is_directory(p, ec)) {
-      throw std::runtime_error("Workspace root does not exist or is not a directory: " + root);
-    }
-    auto canon = std::filesystem::weakly_canonical(p, ec);
-    workspace_root_ = ec ? p.lexically_normal().string() : canon.string();
-    while (workspace_root_.size() > 1 && workspace_root_.back() == '/') {
-      workspace_root_.pop_back();
-    }
+  WorkspaceEngine(std::string canonical_root, size_t slot_id)
+      : workspace_root_(std::move(canonical_root)), slot_id_(slot_id) {
+    g_slot_active_gen[slot_id_].store(0, std::memory_order_release);
+    g_slot_active[slot_id_].store(true, std::memory_order_release);
   }
 
   ~WorkspaceEngine() {
@@ -406,55 +837,20 @@ class WorkspaceEngine {
       ::unlink(active_snapshot_path_.c_str());
       active_snapshot_path_.clear();
     }
-    cleanup_temp_dir_signal_safe();
+    g_slot_active_gen[slot_id_].store(0, std::memory_order_release);
+    g_slot_active[slot_id_].store(false, std::memory_order_release);
   }
+
+  WorkspaceEngine(const WorkspaceEngine&) = delete;
+  WorkspaceEngine& operator=(const WorkspaceEngine&) = delete;
+
+  const std::string& workspace_root() const noexcept { return workspace_root_; }
+  size_t slot_id() const noexcept { return slot_id_; }
+  bool has_session() const noexcept { return session_ != nullptr; }
 
   // Validate and resolve a user-provided path strictly inside workspace_root_.
   ResolvedPath resolve_workspace_path(std::string_view raw) const {
-    if (raw.empty() || raw == ".") {
-      return {workspace_root_, ""};
-    }
-    if (raw.find('\0') != std::string_view::npos) {
-      throw std::invalid_argument("Invalid path containing NUL byte");
-    }
-
-    std::filesystem::path input(raw);
-    std::filesystem::path combined = input.is_absolute()
-        ? input
-        : (std::filesystem::path(workspace_root_) / input);
-
-    std::error_code ec;
-    std::filesystem::path canon = std::filesystem::weakly_canonical(combined, ec);
-    if (ec) {
-      throw std::invalid_argument("Invalid path: " + std::string(raw));
-    }
-    std::string abs_str = canon.string();
-    while (abs_str.size() > 1 && abs_str.back() == '/') abs_str.pop_back();
-
-    // Strict containment check: must equal workspace_root_ or be under workspace_root_ + "/"
-    bool inside = false;
-    if (abs_str == workspace_root_) {
-      inside = true;
-    } else if (workspace_root_ == "/") {
-      inside = !abs_str.empty() && abs_str[0] == '/';
-    } else if (abs_str.size() > workspace_root_.size() &&
-               abs_str[workspace_root_.size()] == '/' &&
-               abs_str.compare(0, workspace_root_.size(), workspace_root_) == 0) {
-      inside = true;
-    }
-
-    if (!inside) {
-      throw std::invalid_argument("Path escapes workspace root: " + std::string(raw));
-    }
-    if (!std::filesystem::exists(canon, ec)) {
-      throw std::invalid_argument("Path does not exist: " + std::string(raw));
-    }
-
-    std::string rel;
-    if (abs_str != workspace_root_) {
-      rel = (workspace_root_ == "/") ? abs_str.substr(1) : abs_str.substr(workspace_root_.size() + 1);
-    }
-    return {std::move(abs_str), std::move(rel)};
+    return resolve_workspace_path_for_root(workspace_root_, raw);
   }
 
   std::string to_relative_path(std::string_view path) const {
@@ -473,53 +869,35 @@ class WorkspaceEngine {
   FreshnessState collect_freshness_state() const {
     FreshnessState state;
 
-    // 1. Track ancestor .gitignore / .git/info/exclude (only walking up if inside a git repo).
-    {
-      std::vector<std::filesystem::path> chain;
-      std::filesystem::path cur(workspace_root_);
-      std::filesystem::path git_dir_root;
-      std::error_code ec;
-      for (int depth = 0; depth < 128; ++depth) {
-        chain.push_back(cur);
-        if (std::filesystem::exists(cur / ".git", ec)) {
-          git_dir_root = cur;
-          break;
-        }
-        auto parent = cur.parent_path();
-        if (parent.empty() || parent == cur) break;
-        cur = std::move(parent);
-      }
-
-      auto record_ignore_file = [&](const std::string& p) {
-        struct stat st{};
-        if (::lstat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
-          state.ignore_files.push_back({p, stat_mtime_ns(st), static_cast<int64_t>(st.st_size)});
-        }
-      };
-
-      if (!git_dir_root.empty()) {
-        record_ignore_file((git_dir_root / ".git" / "info" / "exclude").string());
-        // Record ancestor .gitignore files strictly above workspace_root_ (root itself is recorded in walk)
-        for (size_t i = 1; i < chain.size(); ++i) {
-          record_ignore_file((chain[i] / ".gitignore").string());
-        }
-      }
-    }
-
-    // 2. Walk workspace_root_ respecting .gitignore & skip_hidden=true (matching index build).
+    // 1. Load unified ignore stack and collect every inspected ignore/config file path,
+    //    every watched ancestor/git-info/XDG-git directory, AND absent candidate config/ignore files.
+    std::vector<std::string> loaded_ignore_paths;
+    std::vector<std::string> watched_dirs;
+    std::vector<std::string> candidate_ignore_paths;
     std::string root_canon;
-    auto root_gi = splm::fast::load_root_gitignore(workspace_root_, &root_canon);
+    auto root_gi = splm::fast::load_root_gitignore(
+        workspace_root_, &root_canon, &loaded_ignore_paths, &watched_dirs, &candidate_ignore_paths);
 
+    // 2. Walk workspace_root_ respecting ignore stack & skip_hidden=true (matching index build).
     struct WalkItem {
       std::string abs_path;
+      std::string rel_path;
       std::string canon;
       std::shared_ptr<const splm::fast::GitignoreNode> gi;
       bool is_root = false;
     };
+    struct RawEntry {
+      std::string name;
+      bool is_dir = false;
+      bool have_stat = false;
+      struct stat st{};
+    };
 
     std::vector<WalkItem> stack;
-    stack.push_back({workspace_root_, root_canon, root_gi, true});
+    stack.push_back({workspace_root_, "", root_canon, root_gi, true});
     std::set<std::pair<dev_t, ino_t>> visited;
+    std::vector<RawEntry> raw_entries;
+    raw_entries.reserve(128);
 
     while (!stack.empty()) {
       WalkItem item = std::move(stack.back());
@@ -535,117 +913,249 @@ class WorkspaceEngine {
         continue;
       }
 
-      state.dirs.push_back({item.abs_path, stat_mtime_ns(dst), -1});
-
-      // Record .gitignore in this directory if present (regular file, non-symlink)
-      struct stat gst{};
-      if (::fstatat(dfd, ".gitignore", &gst, AT_SYMLINK_NOFOLLOW) == 0 && S_ISREG(gst.st_mode)) {
-        std::string gpath = item.abs_path;
-        if (!gpath.empty() && gpath.back() != '/') gpath.push_back('/');
-        gpath.append(".gitignore");
-        state.ignore_files.push_back({std::move(gpath), stat_mtime_ns(gst), static_cast<int64_t>(gst.st_size)});
-      }
-
-      auto cur_gi = item.gi;
-      if (!item.is_root) {
-        cur_gi = splm::fast::load_child_gitignore(cur_gi, dfd, item.canon);
-      }
-
       DIR* d = ::fdopendir(dfd);
       if (!d) {
         ::close(dfd);
         continue;
       }
+      const int active_fd = ::dirfd(d);
+
+      raw_entries.clear();
+      uint8_t present_mask = 0;
 
       while (const dirent* ent = ::readdir(d)) {
         const char* nm = ent->d_name;
-        if (nm[0] == '.') continue;  // skip '.', '..', '.git', and hidden entries (skip_hidden=true)
+        if (nm[0] == '.') {
+          if (!item.is_root) {
+            present_mask |= splm::fast::ignore_file_mask(nm);
+          }
+          continue;  // skip '.', '..', '.git', and hidden entries (skip_hidden=true)
+        }
 
         bool is_dir = (ent->d_type == DT_DIR);
         bool is_reg = (ent->d_type == DT_REG);
         struct stat est{};
         bool have_stat = false;
         if (ent->d_type == DT_UNKNOWN) {
-          if (::fstatat(dfd, nm, &est, AT_SYMLINK_NOFOLLOW) != 0) continue;
+          if (::fstatat(active_fd, nm, &est, AT_SYMLINK_NOFOLLOW) != 0) continue;
           have_stat = true;
           is_dir = S_ISDIR(est.st_mode);
           is_reg = S_ISREG(est.st_mode);
         }
 
-        const std::string_view name_sv(nm);
-        if (is_dir) {
+        if (is_dir || is_reg) {
+          raw_entries.push_back({std::string(nm), is_dir, have_stat, est});
+        }
+      }
+
+      auto cur_gi = item.gi;
+      if (!item.is_root && present_mask != 0) {
+        cur_gi = splm::fast::load_child_gitignore(
+            cur_gi, active_fd, item.canon, present_mask, &loaded_ignore_paths);
+      }
+
+      if (state.dir_set.insert(item.abs_path).second) {
+        state.dirs.push_back({
+            item.abs_path,
+            item.rel_path,
+            item.canon,
+            stat_mtime_ns(dst),
+            dst.st_ino,
+            cur_gi,
+            item.is_root,
+        });
+      }
+
+      for (auto& re : raw_entries) {
+        const std::string_view name_sv(re.name);
+        if (re.is_dir) {
           if (cur_gi && cur_gi->is_ignored(item.canon, name_sv, true)) continue;
-          std::string child_abs = item.abs_path;
-          if (!child_abs.empty() && child_abs.back() != '/') child_abs.push_back('/');
-          child_abs.append(name_sv);
-          std::string child_canon = item.canon;
-          if (!child_canon.empty() && child_canon.back() != '/') child_canon.push_back('/');
-          child_canon.append(name_sv);
-          stack.push_back({std::move(child_abs), std::move(child_canon), cur_gi, false});
-        } else if (is_reg) {
+          stack.push_back({
+              join_path_segment(item.abs_path, name_sv),
+              join_rel_segment(item.rel_path, name_sv),
+              join_path_segment(item.canon, name_sv),
+              cur_gi,
+              false,
+          });
+        } else {
           if (cur_gi && cur_gi->is_ignored(item.canon, name_sv, false)) continue;
-          if (!have_stat) {
-            if (::fstatat(dfd, nm, &est, AT_SYMLINK_NOFOLLOW) != 0 || !S_ISREG(est.st_mode)) continue;
+          if (!re.have_stat) {
+            if (::fstatat(active_fd, re.name.c_str(), &re.st, AT_SYMLINK_NOFOLLOW) != 0 ||
+                !S_ISREG(re.st.st_mode)) {
+              continue;
+            }
           }
-          std::string file_abs = item.abs_path;
-          if (!file_abs.empty() && file_abs.back() != '/') file_abs.push_back('/');
-          file_abs.append(name_sv);
-          state.files.push_back({std::move(file_abs), stat_mtime_ns(est), static_cast<int64_t>(est.st_size)});
+          std::string file_abs = join_path_segment(item.abs_path, name_sv);
+          std::string file_rel = join_rel_segment(item.rel_path, name_sv);
+          if (state.file_set.insert(file_abs).second) {
+            state.files.push_back({
+                std::move(file_abs),
+                std::move(file_rel),
+                stat_mtime_ns(re.st),
+                static_cast<int64_t>(re.st.st_size),
+                re.st.st_ino,
+                false,
+                true,
+            });
+          }
         }
       }
       ::closedir(d);
     }
 
+    // 3. Watch ancestor ignore dirs (strictly outside walked workspace dirs), <gitdir>/info,
+    //    <commondir>/info, and XDG git config dir (including absent candidate dirs so their
+    //    creation triggers immediate full rebuild).
+    std::unordered_set<std::string> watched_seen;
+    for (const auto& wd : watched_dirs) {
+      if (wd.empty() || state.dir_set.contains(wd) || !watched_seen.insert(wd).second) continue;
+      struct stat wst{};
+      if (::stat(wd.c_str(), &wst) == 0 && S_ISDIR(wst.st_mode)) {
+        state.watched_ignore_dirs.push_back(
+            {wd, "", stat_mtime_ns(wst), -1, wst.st_ino, false, true});
+      } else {
+        state.watched_ignore_dirs.push_back(
+            {wd, "", 0, -1, 0, false, false});
+      }
+    }
+
+    // 4. Deduplicate and stat every ignore/config file discovered by path_filter
+    //    (preserve strict lstat for repo files; allow stat on symlinked user-owned global dotfiles),
+    //    plus record absent candidate global/git ignore & config files so their creation triggers rebuild.
+    std::sort(loaded_ignore_paths.begin(), loaded_ignore_paths.end());
+    loaded_ignore_paths.erase(
+        std::unique(loaded_ignore_paths.begin(), loaded_ignore_paths.end()),
+        loaded_ignore_paths.end());
+    state.ignore_files.reserve(loaded_ignore_paths.size() + candidate_ignore_paths.size());
+    for (const auto& ip : loaded_ignore_paths) {
+      struct stat ist{};
+      if (::lstat(ip.c_str(), &ist) != 0) continue;
+      if (S_ISREG(ist.st_mode)) {
+        state.ignore_file_set.insert(ip);
+        state.ignore_files.push_back({
+            ip, "", stat_mtime_ns(ist), static_cast<int64_t>(ist.st_size), ist.st_ino, false, true});
+      } else if (S_ISLNK(ist.st_mode)) {
+        struct stat tst{};
+        if (::stat(ip.c_str(), &tst) == 0 && S_ISREG(tst.st_mode)) {
+          state.ignore_file_set.insert(ip);
+          state.ignore_files.push_back({
+              ip, "", stat_mtime_ns(tst), static_cast<int64_t>(tst.st_size), tst.st_ino, true, true});
+        }
+      }
+    }
+
+    std::sort(candidate_ignore_paths.begin(), candidate_ignore_paths.end());
+    candidate_ignore_paths.erase(
+        std::unique(candidate_ignore_paths.begin(), candidate_ignore_paths.end()),
+        candidate_ignore_paths.end());
+    for (const auto& cp : candidate_ignore_paths) {
+      if (cp.empty() || state.ignore_file_set.contains(cp)) continue;
+      struct stat tst{};
+      if (::stat(cp.c_str(), &tst) == 0 && S_ISREG(tst.st_mode)) {
+        state.ignore_files.push_back({
+            cp, "", stat_mtime_ns(tst), static_cast<int64_t>(tst.st_size), tst.st_ino, true, true});
+      } else {
+        state.ignore_files.push_back({
+            cp, "", 0, 0, 0, true, false});
+      }
+    }
+
     return state;
   }
 
-  bool is_snapshot_stale(bool force_check = false) {
-    if (!session_) return true;
-    const auto now = Clock::now();
-    if (!force_check && freshness_.total_entries() > 5000) {
-      const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-          now - last_freshness_check_).count();
-      if (elapsed_ms < 250) return false;
-    }
-    last_freshness_check_ = now;
+  size_t overlay_size() const noexcept {
+    return dirty_files_.size() + created_files_.size() + deleted_files_.size();
+  }
 
-    auto check_list = [](const std::vector<StatStamp>& list, bool is_dir) noexcept -> bool {
-      for (const auto& s : list) {
-        struct stat st{};
-        if (::stat(s.abs_path.c_str(), &st) != 0) return true;
-        if (is_dir) {
-          if (!S_ISDIR(st.st_mode)) return true;
-          if (stat_mtime_ns(st) != s.mtime_ns) return true;
-        } else {
-          if (!S_ISREG(st.st_mode)) return true;
-          if (stat_mtime_ns(st) != s.mtime_ns || static_cast<int64_t>(st.st_size) != s.size) {
-            return true;
-          }
-        }
-      }
-      return false;
-    };
-
-    if (check_list(freshness_.dirs, true)) return true;
-    if (check_list(freshness_.ignore_files, false)) return true;
-    if (check_list(freshness_.files, false)) return true;
+  bool should_compact_overlay() const noexcept {
+    const size_t n = overlay_size();
+    if (n >= kOverlayCompactThreshold) return true;
+    if (files_indexed_ >= 64 && n * 10 > files_indexed_) return true;
     return false;
   }
 
-  void ensure_fresh_index(bool force_rebuild = false) {
-    if (!force_rebuild && session_ != nullptr && !is_snapshot_stale(false)) {
-      return;
+  // Read-only staleness check: returns true iff disk differs from current (base + overlay) state.
+  // Does NOT mutate last_freshness_check_ so status checks never throttle the next search sync.
+  // Sets known_stale_ when staleness is observed so the next sync_freshness() bypasses the 250ms throttle.
+  bool has_unsynced_changes(bool force_check = false) noexcept {
+    if (!session_ || needs_reconcile_) {
+      known_stale_ = true;
+      return true;
+    }
+    if (known_stale_) return true;
+    if (!force_check && freshness_.total_entries() > 5000) {
+      const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+          Clock::now() - last_freshness_check_).count();
+      if (elapsed_ms < 250) return false;
     }
 
-    // Snapshot freshness BEFORE building index so any edit during build is detected on next call.
+    for (const auto& s : freshness_.watched_ignore_dirs) {
+      struct stat st{};
+      const bool exists_dir = (::stat(s.abs_path.c_str(), &st) == 0 && S_ISDIR(st.st_mode));
+      if (!s.existed) {
+        if (exists_dir) { known_stale_ = true; return true; }
+      } else {
+        if (!exists_dir || stat_mtime_ns(st) != s.mtime_ns || st.st_ino != s.ino) {
+          known_stale_ = true;
+          return true;
+        }
+      }
+    }
+
+    for (const auto& s : freshness_.ignore_files) {
+      struct stat st{};
+      const int rc = s.follow_symlinks ? ::stat(s.abs_path.c_str(), &st)
+                                       : ::lstat(s.abs_path.c_str(), &st);
+      const bool exists_reg = (rc == 0 && S_ISREG(st.st_mode));
+      if (!s.existed) {
+        if (exists_reg) { known_stale_ = true; return true; }
+      } else {
+        if (!exists_reg ||
+            stat_mtime_ns(st) != s.mtime_ns ||
+            static_cast<int64_t>(st.st_size) != s.size ||
+            st.st_ino != s.ino) {
+          known_stale_ = true;
+          return true;
+        }
+      }
+    }
+
+    for (const auto& d : freshness_.dirs) {
+      struct stat st{};
+      const int rc = d.is_root ? ::stat(d.abs_path.c_str(), &st)
+                               : ::lstat(d.abs_path.c_str(), &st);
+      if (rc != 0 || !S_ISDIR(st.st_mode) ||
+          stat_mtime_ns(st) != d.mtime_ns || st.st_ino != d.ino) {
+        known_stale_ = true;
+        return true;
+      }
+    }
+
+    for (const auto& f : freshness_.files) {
+      struct stat st{};
+      if (::lstat(f.abs_path.c_str(), &st) != 0 || !S_ISREG(st.st_mode) ||
+          stat_mtime_ns(st) != f.mtime_ns ||
+          static_cast<int64_t>(st.st_size) != f.size ||
+          st.st_ino != f.ino) {
+        known_stale_ = true;
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  void rebuild_full_snapshot() {
+    // Snapshot freshness BEFORE building index so any edit during build is caught on next call.
     FreshnessState next_freshness = collect_freshness_state();
 
-    const uint64_t next_gen = g_snap_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
+    const uint64_t next_gen = g_slot_gen[slot_id_].fetch_add(1, std::memory_order_acq_rel) + 1;
     char next_buf[PATH_MAX];
-    if (format_snap_path_signal_safe(next_buf, sizeof(next_buf), next_gen) == 0) {
+    const size_t nlen = format_slot_snap_path_signal_safe(next_buf, sizeof(next_buf), slot_id_, next_gen);
+    if (nlen == 0) {
       throw std::runtime_error("Failed to format temporary snapshot path");
     }
-    std::string next_snap(next_buf);
+    std::string next_snap(next_buf, nlen);
 
     GrepV2Options idx_opts;
     idx_opts.snapshot = true;
@@ -656,26 +1166,46 @@ class WorkspaceEngine {
 
     IndexV2Stats st{};
     std::unique_ptr<GrepV2Session> next_session;
+    std::unordered_set<std::string> next_base_files;
     try {
       st = build_trigram_index_v2(workspace_root_, next_snap, idx_opts);
       GrepV2Options init_opts;
       init_opts.use_aot_policy = true;
       init_opts.model_kind = "aot";
       next_session = std::make_unique<GrepV2Session>(next_snap, init_opts);
+
+      // Record the exact set of relative paths embedded in the snapshot to prevent
+      // any snapshot-vs-freshness race from misclassifying base files as created_files_.
+      std::vector<std::string> raw_base;
+      GrepV2Options lopts;
+      lopts.strip_root = workspace_root_;
+      next_session->list_files(raw_base, lopts);
+      next_base_files.reserve(raw_base.size());
+      for (auto& p : raw_base) next_base_files.insert(std::move(p));
     } catch (...) {
       ::unlink(next_snap.c_str());
-      throw;  // Previous session_ and stats remain completely intact!
+      throw;  // Previous session_, overlay, base_files_, and stats remain completely intact!
     }
 
-    // Atomic swap: commit new session & stats, then unlink previous snapshot file.
+    // Atomic swap: commit new session & stats, clear overlay, unlink previous snapshot file.
     std::string old_snap = std::move(active_snapshot_path_);
     session_ = std::move(next_session);
     active_snapshot_path_ = std::move(next_snap);
+    base_files_ = std::move(next_base_files);
+    g_slot_active_gen[slot_id_].store(next_gen, std::memory_order_release);
+
+    dirty_files_.clear();
+    created_files_.clear();
+    deleted_files_.clear();
+    ++rebuild_count_;
+
     files_indexed_ = st.files_indexed;
     bytes_indexed_ = st.bytes_indexed;
     index_bytes_ = st.index_bytes;
     build_ms_ = st.elapsed_ms;
     freshness_ = std::move(next_freshness);
+    needs_reconcile_ = false;
+    known_stale_ = false;
     indexed_at_ = Clock::now();
     last_freshness_check_ = indexed_at_;
 
@@ -684,23 +1214,428 @@ class WorkspaceEngine {
     }
   }
 
-  Value handle_index_status(const Value& args) {
-    bool rebuild = false;
-    if (const Value* v = args.get("rebuild")) {
-      if (!v->is_bool()) throw std::invalid_argument("'rebuild' must be a boolean");
-      rebuild = v->as_bool();
+  // Incremental freshness sync: patches dirty/created/deleted overlay without full rebuild.
+  // Escalates to atomic full rebuild ONLY on ignore-file/config changes, compaction threshold,
+  // reconciliation required, or force_rebuild.
+  // Transactional: stages directory-discovery mutations locally so any escalated rebuild that
+  // throws leaves the live session_ paired with completely uncorrupted freshness_/overlay state.
+  void sync_freshness(bool force_rebuild = false) {
+    if (force_rebuild || session_ == nullptr || needs_reconcile_) {
+      rebuild_full_snapshot();
+      return;
     }
-    if (rebuild) {
-      ensure_fresh_index(true);
+
+    if (!known_stale_ && freshness_.total_entries() > 5000) {
+      const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+          Clock::now() - last_freshness_check_).count();
+      if (elapsed_ms < 250) return;
     }
+
+    // Step A: Read-only check of tracked ignore files & watched dirs -> full rebuild on any change.
+    for (const auto& s : freshness_.watched_ignore_dirs) {
+      struct stat st{};
+      const bool exists_dir = (::stat(s.abs_path.c_str(), &st) == 0 && S_ISDIR(st.st_mode));
+      const bool changed = !s.existed
+          ? exists_dir
+          : (!exists_dir || stat_mtime_ns(st) != s.mtime_ns || st.st_ino != s.ino);
+      if (changed) {
+        rebuild_full_snapshot();
+        return;
+      }
+    }
+    for (const auto& s : freshness_.ignore_files) {
+      struct stat st{};
+      const int rc = s.follow_symlinks ? ::stat(s.abs_path.c_str(), &st)
+                                       : ::lstat(s.abs_path.c_str(), &st);
+      const bool exists_reg = (rc == 0 && S_ISREG(st.st_mode));
+      const bool changed = !s.existed
+          ? exists_reg
+          : (!exists_reg ||
+             stat_mtime_ns(st) != s.mtime_ns ||
+             static_cast<int64_t>(st.st_size) != s.size ||
+             st.st_ino != s.ino);
+      if (changed) {
+        rebuild_full_snapshot();
+        return;
+      }
+    }
+
+    // Step B: Read-only scan of walked workspace directories; stage ALL discovered mutations locally
+    //         so if any directory requires full rebuild (new ignore file, root changed) and the
+    //         rebuild throws, `this` remains 100% untouched and consistent!
+    const size_t orig_dir_count = freshness_.dirs.size();
+    std::vector<bool> keep_dir_flags;
+    std::vector<std::tuple<size_t, int64_t, ino_t>> updated_dir_stamps;
+    std::vector<DirStamp> added_dirs;
+    std::unordered_set<std::string> added_dir_set;
+    std::vector<StatStamp> added_files;
+    std::unordered_set<std::string> added_file_set;
+    bool need_full_rebuild = false;
+
+    auto mark_dir_removed = [&](size_t idx) {
+      if (keep_dir_flags.empty()) keep_dir_flags.assign(orig_dir_count, true);
+      keep_dir_flags[idx] = false;
+    };
+
+    auto stage_new_file = [&](std::string file_abs,
+                              std::string file_rel,
+                              const struct stat& st) {
+      if (freshness_.file_set.contains(file_abs) || !added_file_set.insert(file_abs).second) {
+        return;
+      }
+      added_files.push_back({
+          std::move(file_abs),
+          std::move(file_rel),
+          stat_mtime_ns(st),
+          static_cast<int64_t>(st.st_size),
+          st.st_ino,
+          false,
+          true,
+      });
+    };
+
+    auto walk_new_subdir = [&](const std::string& start_abs,
+                               const std::string& start_rel,
+                               const std::string& start_canon,
+                               const std::shared_ptr<const splm::fast::GitignoreNode>& parent_gi) -> bool {
+      struct SubItem {
+        std::string abs_path;
+        std::string rel_path;
+        std::string canon;
+        std::shared_ptr<const splm::fast::GitignoreNode> gi;
+      };
+      std::vector<SubItem> sub_stack;
+      sub_stack.push_back({start_abs, start_rel, start_canon, parent_gi});
+      std::set<std::pair<dev_t, ino_t>> visited;
+
+      while (!sub_stack.empty()) {
+        SubItem cur = std::move(sub_stack.back());
+        sub_stack.pop_back();
+
+        int sfd = ::open(cur.abs_path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+        if (sfd < 0) continue;
+
+        struct stat sst{};
+        if (::fstat(sfd, &sst) != 0 || !visited.insert({sst.st_dev, sst.st_ino}).second) {
+          ::close(sfd);
+          continue;
+        }
+
+        DIR* sd = ::fdopendir(sfd);
+        if (!sd) {
+          ::close(sfd);
+          continue;
+        }
+        const int active_sfd = ::dirfd(sd);
+
+        struct SubRaw {
+          std::string name;
+          bool is_dir = false;
+          bool have_stat = false;
+          struct stat st{};
+        };
+        std::vector<SubRaw> entries;
+        bool saw_ignore_file = false;
+
+        while (const dirent* ent = ::readdir(sd)) {
+          const char* nm = ent->d_name;
+          if (nm[0] == '.') {
+            if (splm::fast::ignore_file_mask(nm) != 0) {
+              saw_ignore_file = true;
+              break;
+            }
+            continue;
+          }
+          bool is_dir = (ent->d_type == DT_DIR);
+          bool is_reg = (ent->d_type == DT_REG);
+          struct stat est{};
+          bool have_stat = false;
+          if (ent->d_type == DT_UNKNOWN) {
+            if (::fstatat(active_sfd, nm, &est, AT_SYMLINK_NOFOLLOW) != 0) continue;
+            have_stat = true;
+            is_dir = S_ISDIR(est.st_mode);
+            is_reg = S_ISREG(est.st_mode);
+          }
+          if (is_dir || is_reg) {
+            entries.push_back({std::string(nm), is_dir, have_stat, est});
+          }
+        }
+
+        if (saw_ignore_file) {
+          ::closedir(sd);
+          return false;  // New ignore file inside new subdir -> escalate to full rebuild!
+        }
+
+        if (!freshness_.dir_set.contains(cur.abs_path) && added_dir_set.insert(cur.abs_path).second) {
+          added_dirs.push_back({
+              cur.abs_path,
+              cur.rel_path,
+              cur.canon,
+              stat_mtime_ns(sst),
+              sst.st_ino,
+              cur.gi,
+              false,
+          });
+        }
+
+        for (auto& re : entries) {
+          const std::string_view name_sv(re.name);
+          if (re.is_dir) {
+            if (cur.gi && cur.gi->is_ignored(cur.canon, name_sv, true)) continue;
+            std::string child_abs = join_path_segment(cur.abs_path, name_sv);
+            if (freshness_.dir_set.contains(child_abs) || added_dir_set.contains(child_abs)) continue;
+            sub_stack.push_back({
+                std::move(child_abs),
+                join_rel_segment(cur.rel_path, name_sv),
+                join_path_segment(cur.canon, name_sv),
+                cur.gi,
+            });
+          } else {
+            if (cur.gi && cur.gi->is_ignored(cur.canon, name_sv, false)) continue;
+            if (!re.have_stat) {
+              if (::fstatat(active_sfd, re.name.c_str(), &re.st, AT_SYMLINK_NOFOLLOW) != 0 ||
+                  !S_ISREG(re.st.st_mode)) {
+                continue;
+              }
+            }
+            stage_new_file(join_path_segment(cur.abs_path, name_sv),
+                           join_rel_segment(cur.rel_path, name_sv),
+                           re.st);
+          }
+        }
+        ::closedir(sd);
+      }
+      return true;
+    };
+
+    for (size_t i = 0; i < orig_dir_count; ++i) {
+      const auto& ds = freshness_.dirs[i];
+      struct stat st{};
+      const int rc = ds.is_root ? ::stat(ds.abs_path.c_str(), &st)
+                                : ::lstat(ds.abs_path.c_str(), &st);
+      if (rc != 0 || !S_ISDIR(st.st_mode)) {
+        if (ds.is_root) {
+          need_full_rebuild = true;
+          break;
+        }
+        mark_dir_removed(i);
+        continue;  // Directory disappeared; its files are tombstoned in Step C.
+      }
+
+      const int64_t cur_mtime = stat_mtime_ns(st);
+      if (cur_mtime != ds.mtime_ns || st.st_ino != ds.ino) {
+        const int open_flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC | (ds.is_root ? 0 : O_NOFOLLOW);
+        int dfd = ::open(ds.abs_path.c_str(), open_flags);
+        if (dfd < 0) {
+          if (ds.is_root) {
+            need_full_rebuild = true;
+            break;
+          }
+          mark_dir_removed(i);
+          continue;
+        }
+
+        struct stat fst{};
+        const bool have_fst = (::fstat(dfd, &fst) == 0);
+        const int64_t opened_mtime = have_fst ? stat_mtime_ns(fst) : cur_mtime;
+        const ino_t opened_ino = have_fst ? fst.st_ino : st.st_ino;
+
+        DIR* d = ::fdopendir(dfd);
+        if (!d) {
+          ::close(dfd);
+          if (ds.is_root) {
+            need_full_rebuild = true;
+            break;
+          }
+          mark_dir_removed(i);
+          continue;
+        }
+        const int active_fd = ::dirfd(d);
+
+        while (const dirent* ent = ::readdir(d)) {
+          const char* nm = ent->d_name;
+          if (nm[0] == '.') {
+            if (splm::fast::ignore_file_mask(nm) != 0) {
+              std::string ign_abs = join_path_segment(ds.abs_path, nm);
+              if (!freshness_.ignore_file_set.contains(ign_abs)) {
+                need_full_rebuild = true;
+                break;
+              }
+            }
+            continue;
+          }
+
+          bool is_dir = (ent->d_type == DT_DIR);
+          bool is_reg = (ent->d_type == DT_REG);
+          struct stat est{};
+          bool have_stat = false;
+          if (ent->d_type == DT_UNKNOWN) {
+            if (::fstatat(active_fd, nm, &est, AT_SYMLINK_NOFOLLOW) != 0) continue;
+            have_stat = true;
+            is_dir = S_ISDIR(est.st_mode);
+            is_reg = S_ISREG(est.st_mode);
+          }
+
+          const std::string_view name_sv(nm);
+          if (is_dir) {
+            std::string child_abs = join_path_segment(ds.abs_path, name_sv);
+            if (freshness_.dir_set.contains(child_abs) || added_dir_set.contains(child_abs)) continue;
+            if (ds.gi && ds.gi->is_ignored(ds.canon, name_sv, true)) continue;
+            if (!walk_new_subdir(child_abs,
+                                 join_rel_segment(ds.rel_path, name_sv),
+                                 join_path_segment(ds.canon, name_sv),
+                                 ds.gi)) {
+              need_full_rebuild = true;
+              break;
+            }
+          } else if (is_reg) {
+            std::string file_abs = join_path_segment(ds.abs_path, name_sv);
+            if (freshness_.file_set.contains(file_abs) || added_file_set.contains(file_abs)) continue;
+            if (ds.gi && ds.gi->is_ignored(ds.canon, name_sv, false)) continue;
+            if (!have_stat) {
+              if (::fstatat(active_fd, nm, &est, AT_SYMLINK_NOFOLLOW) != 0 ||
+                  !S_ISREG(est.st_mode)) {
+                continue;
+              }
+            }
+            stage_new_file(std::move(file_abs),
+                           join_rel_segment(ds.rel_path, name_sv),
+                           est);
+          }
+        }
+        ::closedir(d);
+
+        if (need_full_rebuild) break;
+        updated_dir_stamps.emplace_back(i, opened_mtime, opened_ino);
+      }
+    }
+
+    if (need_full_rebuild) {
+      rebuild_full_snapshot();
+      return;
+    }
+
+    // Commit Step B + Step C atomically with a reconcile guard in case of OOM mid-commit.
+    struct ReconcileGuard {
+      bool& flag;
+      bool committed = false;
+      ~ReconcileGuard() {
+        if (!committed) flag = true;
+      }
+    } reconcile_guard{needs_reconcile_};
+
+    for (const auto& [idx, mtime, ino] : updated_dir_stamps) {
+      freshness_.dirs[idx].mtime_ns = mtime;
+      freshness_.dirs[idx].ino = ino;
+    }
+    if (!keep_dir_flags.empty()) {
+      size_t keep_d = 0;
+      for (size_t i = 0; i < orig_dir_count; ++i) {
+        if (!keep_dir_flags[i]) {
+          freshness_.dir_set.erase(freshness_.dirs[i].abs_path);
+          continue;
+        }
+        if (keep_d != i) freshness_.dirs[keep_d] = std::move(freshness_.dirs[i]);
+        ++keep_d;
+      }
+      freshness_.dirs.resize(keep_d);
+    }
+    if (!added_dirs.empty()) {
+      for (auto& ad : added_dirs) {
+        if (freshness_.dir_set.insert(ad.abs_path).second) {
+          freshness_.dirs.push_back(std::move(ad));
+        }
+      }
+    }
+
+    const size_t orig_file_count = freshness_.files.size();
+    for (auto& nf : added_files) {
+      if (freshness_.file_set.insert(nf.abs_path).second) {
+        std::string rel = nf.rel_path;
+        freshness_.files.push_back(std::move(nf));
+        // If this path exists in the base snapshot (base_files_), NEVER classify it as created_files_!
+        if (base_files_.contains(rel)) {
+          deleted_files_.erase(rel);
+          created_files_.erase(rel);
+          dirty_files_.insert(std::move(rel));
+        } else {
+          deleted_files_.erase(rel);
+          created_files_.insert(std::move(rel));
+        }
+      }
+    }
+
+    // Step C: Check tracked regular files for modifications or deletions.
+    size_t write_f = 0;
+    for (size_t i = 0; i < orig_file_count; ++i) {
+      auto& f = freshness_.files[i];
+      struct stat st{};
+      if (::lstat(f.abs_path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
+        freshness_.file_set.erase(f.abs_path);
+        created_files_.erase(f.rel_path);
+        dirty_files_.erase(f.rel_path);
+        // Any file present in the base snapshot MUST be tombstoned in deleted_files_.
+        if (base_files_.contains(f.rel_path)) {
+          deleted_files_.insert(f.rel_path);
+        }
+        continue;
+      }
+      const int64_t mns = stat_mtime_ns(st);
+      const int64_t sz = static_cast<int64_t>(st.st_size);
+      if (mns != f.mtime_ns || sz != f.size || st.st_ino != f.ino) {
+        f.mtime_ns = mns;
+        f.size = sz;
+        f.ino = st.st_ino;
+        if (base_files_.contains(f.rel_path)) {
+          deleted_files_.erase(f.rel_path);
+          created_files_.erase(f.rel_path);
+          dirty_files_.insert(f.rel_path);
+        } else {
+          deleted_files_.erase(f.rel_path);
+          created_files_.insert(f.rel_path);
+        }
+      }
+      if (write_f != i) freshness_.files[write_f] = std::move(f);
+      ++write_f;
+    }
+    for (size_t i = orig_file_count; i < freshness_.files.size(); ++i) {
+      if (write_f != i) freshness_.files[write_f] = std::move(freshness_.files[i]);
+      ++write_f;
+    }
+    freshness_.files.resize(write_f);
+
+    reconcile_guard.committed = true;
+
+    // Step D: Compact overlay into a fresh atomic snapshot once threshold is reached.
+    // Note: freshness_ + overlay sets are already 100% consistent with live session_ even if
+    // compaction throws; leaving known_stale_ clear would skip retry on >5000-entry repos, so
+    // only mark fresh AFTER compaction (or if compaction is not needed).
+    if (should_compact_overlay()) {
+      rebuild_full_snapshot();
+      return;
+    }
+
+    known_stale_ = false;
+    last_freshness_check_ = Clock::now();
+  }
+
+  void ensure_fresh_index(bool force_rebuild = false) {
+    sync_freshness(force_rebuild);
+  }
+
+  Value build_status_summary(bool check_disk, bool force_stale_check) {
     const bool is_indexed = (session_ != nullptr);
-    const bool stale = is_indexed ? is_snapshot_stale(true) : false;
+    bool stale = false;
+    if (is_indexed) {
+      stale = check_disk ? has_unsynced_changes(force_stale_check) : (known_stale_ || needs_reconcile_);
+    }
     const int64_t age_ms = is_indexed
         ? std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - indexed_at_).count()
         : 0;
 
     Value res = Value::object();
     res.set("workspace_root", workspace_root_);
+    res.set("workspace", workspace_root_);
     res.set("indexed", is_indexed);
     res.set("stale", stale);
     res.set("index_age_ms", age_ms);
@@ -708,213 +1643,193 @@ class WorkspaceEngine {
     res.set("bytes_indexed", bytes_indexed_);
     res.set("index_bytes", index_bytes_);
     res.set("build_ms", build_ms_);
+    res.set("rebuild_count", rebuild_count_);
+    res.set("overlay_dirty_files", dirty_files_.size());
+    res.set("overlay_created_files", created_files_.size());
+    res.set("overlay_deleted_files", deleted_files_.size());
     return res;
   }
 
-  Value handle_files(const Value& args) {
-    const auto t0 = Clock::now();
-
-    std::string rel_path_arg;
-    if (const Value* v = args.get("path")) {
-      if (!v->is_string()) throw std::invalid_argument("'path' must be a string");
-      rel_path_arg = v->as_string();
-    }
-    ResolvedPath target = resolve_workspace_path(rel_path_arg);
-
-    std::vector<std::string> globs;
-    if (const Value* v = args.get("glob")) {
-      if (!v->is_string()) throw std::invalid_argument("'glob' must be a string");
-      if (!v->as_string().empty()) globs.push_back(v->as_string());
-    }
-    if (const Value* v = args.get("globs")) {
-      if (!v->is_array()) throw std::invalid_argument("'globs' must be an array of strings");
-      for (const auto& elem : v->as_array()) {
-        if (!elem.is_string()) throw std::invalid_argument("'globs' elements must be strings");
-        if (!elem.as_string().empty()) globs.push_back(elem.as_string());
-      }
-    }
-
-    const int64_t max_files = parse_strict_int_param(args, "max_files", 200, 1, 5000);
-
-    bool include_ignored = false;
-    if (const Value* v = args.get("include_ignored")) {
-      if (!v->is_bool()) throw std::invalid_argument("'include_ignored' must be a boolean");
-      include_ignored = v->as_bool();
-    }
-
+  Value handle_validated_files(const ValidatedFilesArgs& vf,
+                               const ResolvedPath& target,
+                               Clock::time_point t0) {
     std::vector<std::string> files;
-    if (!include_ignored && session_ != nullptr) {
-      ensure_fresh_index(false);
-      GrepV2Options lopts;
-      lopts.globs = globs;
-      lopts.strip_root = workspace_root_;
-      if (!target.rel_path.empty()) lopts.path_prefixes.push_back(target.rel_path);
-      session_->list_files(files, lopts);
-    } else {
-      GrepV2Options lopts;
-      lopts.globs = globs;
-      lopts.strip_root = workspace_root_;
-      lopts.no_ignore = include_ignored;
-      lopts.skip_hidden = !include_ignored;
-      std::vector<std::string> abs_files;
-      list_files_v2_streaming(target.abs_path, lopts, -1, &abs_files);
-      files.reserve(abs_files.size());
-      for (const auto& af : abs_files) {
-        files.push_back(to_relative_path(af));
+    if (!vf.include_ignored && session_ != nullptr) {
+      bool use_indexed_list = true;
+      try {
+        sync_freshness(false);
+      } catch (const std::exception&) {
+        use_indexed_list = false;
+      }
+      if (use_indexed_list && session_ != nullptr) {
+        GrepV2Options lopts;
+        lopts.globs = vf.globs;
+        lopts.strip_root = workspace_root_;
+        if (!target.rel_path.empty()) lopts.path_prefixes.push_back(target.rel_path);
+        session_->list_files(files, lopts);
+
+        if (!deleted_files_.empty()) {
+          std::erase_if(files, [&](const std::string& p) { return deleted_files_.contains(p); });
+        }
+        if (!created_files_.empty()) {
+          splm::fast::GlobFilter gf(vf.globs);
+          for (const auto& rel : created_files_) {
+            if (!path_matches_prefix(rel, target.rel_path)) continue;
+            if (!gf.empty() && !gf.match_file(rel, splm::fast::GlobFilter::basename_of(rel))) continue;
+            files.push_back(rel);
+          }
+        }
+        const double elapsed_us = std::chrono::duration<double, std::micro>(Clock::now() - t0).count();
+        return build_files_response(workspace_root_, std::move(files), vf.max_files, elapsed_us);
       }
     }
-
-    std::sort(files.begin(), files.end());
-    const size_t total_files = files.size();
-    const bool truncated = total_files > static_cast<size_t>(max_files);
-    if (truncated) files.resize(static_cast<size_t>(max_files));
-
-    const double elapsed_us = std::chrono::duration<double, std::micro>(Clock::now() - t0).count();
-
-    Value res = Value::object();
-    res.set("total_files", total_files);
-    res.set("returned_files", files.size());
-    res.set("truncated", truncated);
-    res.set("elapsed_us", elapsed_us);
-    Value farr = Value::array();
-    for (const auto& f : files) farr.push(f);
-    res.set("files", std::move(farr));
-    return res;
+    return run_streaming_files_for_root(workspace_root_, vf, target, t0);
   }
 
-  Value run_single_search(const Value& args,
-                          int64_t default_max_results,
-                          int64_t default_max_per_file,
-                          int64_t default_max_line_chars,
-                          const std::string& default_mode,
-                          bool skip_freshness_check = false) {
-    const Value* pat_v = args.get("pattern");
-    if (!pat_v || !pat_v->is_string() || pat_v->as_string().empty()) {
-      throw std::invalid_argument("'pattern' is required and must be a non-empty string");
-    }
-    const std::string pattern = pat_v->as_string();
+  Value execute_validated_search(const ValidatedSearchArgs& vq,
+                                 std::vector<ResolvedPath> targets,
+                                 bool skip_freshness_check = false,
+                                 double pre_freshness_us = 0.0,
+                                 std::string pre_fallback_reason = {}) {
+    bool use_indexed = vq.use_indexed;
+    double freshness_us = pre_freshness_us;
+    std::string fallback_reason = std::move(pre_fallback_reason);
 
-    bool case_insensitive = false;
-    if (const Value* v = args.get("case_insensitive")) {
-      if (!v->is_bool()) throw std::invalid_argument("'case_insensitive' must be a boolean");
-      case_insensitive = v->as_bool();
-    }
-    bool regex = false;
-    if (const Value* v = args.get("regex")) {
-      if (!v->is_bool()) throw std::invalid_argument("'regex' must be a boolean");
-      regex = v->as_bool();
-    }
-    bool pcre = false;
-    if (const Value* v = args.get("pcre")) {
-      if (!v->is_bool()) throw std::invalid_argument("'pcre' must be a boolean");
-      pcre = v->as_bool();
-      if (pcre) regex = true;
-    }
-    bool word = false;
-    if (const Value* v = args.get("word")) {
-      if (!v->is_bool()) throw std::invalid_argument("'word' must be a boolean");
-      word = v->as_bool();
-    }
-    if (!regex && pattern.find('\n') != std::string::npos) {
-      throw std::invalid_argument("Literal pattern must not contain newline characters");
-    }
-
-    const int64_t context_lines = parse_strict_int_param(args, "context_lines", 0, 0, 20);
-    const int64_t max_results = parse_strict_int_param(args, "max_results", default_max_results, 1, 500);
-    const int64_t max_per_file = parse_strict_int_param(args, "max_per_file", default_max_per_file, 1, 200);
-    const int64_t max_line_chars = parse_strict_int_param(args, "max_line_chars", default_max_line_chars, 40, 2000);
-    const int64_t offset = parse_strict_int_param(args, "offset", 0, 0, 100000);
-
-    bool include_ignored = false;
-    if (const Value* v = args.get("include_ignored")) {
-      if (!v->is_bool()) throw std::invalid_argument("'include_ignored' must be a boolean");
-      include_ignored = v->as_bool();
-    }
-
-    std::string mode = default_mode;
-    if (const Value* v = args.get("mode")) {
-      if (!v->is_string()) throw std::invalid_argument("'mode' must be a string");
-      mode = v->as_string();
-    }
-    if (mode != "auto" && mode != "indexed" && mode != "live") {
-      throw std::invalid_argument("'mode' must be one of 'auto', 'indexed', or 'live'");
-    }
-    if (mode == "indexed" && include_ignored) {
-      throw std::invalid_argument(
-          "mode='indexed' cannot be combined with include_ignored=true; "
-          "use mode='live' or mode='auto' when include_ignored is true");
-    }
-
-    std::vector<ResolvedPath> targets;
-    if (const Value* v = args.get("path")) {
-      if (!v->is_string()) throw std::invalid_argument("'path' must be a string");
-      if (!v->as_string().empty()) targets.push_back(resolve_workspace_path(v->as_string()));
-    }
-    if (const Value* v = args.get("paths")) {
-      if (!v->is_array()) throw std::invalid_argument("'paths' must be an array of strings");
-      for (const auto& elem : v->as_array()) {
-        if (!elem.is_string()) throw std::invalid_argument("'paths' elements must be strings");
-        if (!elem.as_string().empty()) targets.push_back(resolve_workspace_path(elem.as_string()));
-      }
-    }
-    targets = deduplicate_resolved_paths(std::move(targets));
-
-    std::vector<std::string> globs;
-    if (const Value* v = args.get("glob")) {
-      if (!v->is_string()) throw std::invalid_argument("'glob' must be a string");
-      if (!v->as_string().empty()) globs.push_back(v->as_string());
-    }
-    if (const Value* v = args.get("globs")) {
-      if (!v->is_array()) throw std::invalid_argument("'globs' must be an array of strings");
-      for (const auto& elem : v->as_array()) {
-        if (!elem.is_string()) throw std::invalid_argument("'globs' elements must be strings");
-        if (!elem.as_string().empty()) globs.push_back(elem.as_string());
-      }
-    }
-
-    const bool use_indexed = (mode == "indexed") || (mode == "auto" && !include_ignored);
-    const std::string mode_used = use_indexed ? "indexed" : "live";
-
-    if (use_indexed) {
+    if (!fallback_reason.empty()) {
+      use_indexed = false;
+    } else if (use_indexed) {
       if (!skip_freshness_check || !session_) {
-        ensure_fresh_index(false);
+        const auto tf0 = Clock::now();
+        try {
+          sync_freshness(false);
+        } catch (const std::exception& e) {
+          if (vq.mode == "auto") {
+            use_indexed = false;
+            fallback_reason = e.what();
+          } else {
+            throw;
+          }
+        }
+        freshness_us += std::chrono::duration<double, std::micro>(Clock::now() - tf0).count();
       }
     }
+
+    const std::string mode_used = use_indexed ? "indexed" : "live";
 
     const auto t0 = Clock::now();
     GrepV2Options sopts;
     sopts.use_aot_policy = true;
     sopts.model_kind = "aot";
-    sopts.case_insensitive = case_insensitive;
-    sopts.regex = regex;
-    sopts.pcre = pcre;
-    sopts.word_regexp = word;
-    sopts.globs = globs;
+    sopts.case_insensitive = vq.case_insensitive;
+    sopts.regex = vq.regex;
+    sopts.pcre = vq.pcre;
+    sopts.word_regexp = vq.word;
+    sopts.globs = vq.globs;
     sopts.strip_root = workspace_root_;
-    sopts.before_context = static_cast<uint32_t>(context_lines);
-    sopts.after_context = static_cast<uint32_t>(context_lines);
-    // Cap per file deterministically; apply global offset + max_results AFTER deterministic sort.
-    sopts.max_emitted_per_file = static_cast<size_t>(max_per_file);
+    sopts.before_context = static_cast<uint32_t>(vq.context_lines);
+    sopts.after_context = static_cast<uint32_t>(vq.context_lines);
+    sopts.max_emitted_per_file = static_cast<size_t>(vq.max_per_file);
     sopts.max_matches = 0;
-    sopts.max_line_chars = static_cast<size_t>(max_line_chars);
+    const size_t retain_cap = static_cast<size_t>(vq.offset + vq.max_results) + 1;
+    sopts.max_retained_matches = retain_cap;
+    sopts.max_line_chars = static_cast<size_t>(vq.max_line_chars);
     sopts.collect_file_counts = true;
-    sopts.no_ignore = include_ignored;
-    sopts.skip_hidden = !include_ignored;
+    sopts.no_ignore = vq.include_ignored;
+    sopts.skip_hidden = !vq.include_ignored;
 
     GrepV2Stats total{};
     std::vector<GrepMatch> matches;
+    std::unordered_map<std::string, size_t> merged_counts;
 
     if (use_indexed) {
       for (const auto& tp : targets) {
         if (!tp.rel_path.empty()) sopts.path_prefixes.push_back(tp.rel_path);
       }
-      total = session_->search(pattern, sopts, &matches);
+
+      // Skip all dirty, deleted, and created paths directly in base snapshot candidate filtering
+      // so (1) base never double-counts any raced file, and (2) max_retained_matches is exact!
+      const bool has_tombstones = !dirty_files_.empty() || !deleted_files_.empty() || !created_files_.empty();
+      if (has_tombstones) {
+        sopts.excluded_paths.reserve(dirty_files_.size() + deleted_files_.size() + created_files_.size());
+        for (const auto& p : dirty_files_) sopts.excluded_paths.push_back(p);
+        for (const auto& p : deleted_files_) sopts.excluded_paths.push_back(p);
+        for (const auto& p : created_files_) sopts.excluded_paths.push_back(p);
+        std::sort(sopts.excluded_paths.begin(), sopts.excluded_paths.end());
+        sopts.excluded_paths.erase(
+            std::unique(sopts.excluded_paths.begin(), sopts.excluded_paths.end()),
+            sopts.excluded_paths.end());
+      }
+
+      total = session_->search(vq.pattern, sopts, &matches);
+
+      auto is_suppressed_in_base = [&](const std::string& rel) noexcept {
+        return dirty_files_.contains(rel) || deleted_files_.contains(rel) || created_files_.contains(rel);
+      };
+
+      for (auto& m : matches) {
+        m.path = to_relative_path(m.path);
+      }
+      if (has_tombstones) {
+        std::erase_if(matches, [&](const GrepMatch& m) {
+          return is_suppressed_in_base(m.path);
+        });
+      }
+
+      merged_counts.reserve(total.file_counts.size() + dirty_files_.size() + created_files_.size());
+      size_t exact_lines_matched = 0;
+      for (const auto& kv : total.file_counts) {
+        std::string rel = to_relative_path(kv.first);
+        if (has_tombstones && is_suppressed_in_base(rel)) {
+          continue;
+        }
+        merged_counts[rel] += kv.second;
+        exact_lines_matched += kv.second;
+      }
+
+      // Live-scan dirty & newly created overlay files matching targets + globs.
+      if (!dirty_files_.empty() || !created_files_.empty()) {
+        splm::fast::GlobFilter gf(vq.globs);
+        GrepV2Options live_opts = sopts;
+        live_opts.threads = 1;
+        live_opts.globs.clear();
+        live_opts.path_prefixes.clear();
+        live_opts.excluded_paths.clear();
+        live_opts.max_retained_matches = 0;
+        live_opts.no_ignore = true;
+        live_opts.skip_hidden = false;
+        live_opts.skip_binary = true;
+
+        auto scan_overlay_set = [&](const std::unordered_set<std::string>& set) {
+          for (const auto& rel : set) {
+            if (!path_matches_targets(rel, targets)) continue;
+            if (!gf.empty() && !gf.match_file(rel, splm::fast::GlobFilter::basename_of(rel))) {
+              continue;
+            }
+            const std::string abs_path = join_path_segment(workspace_root_, rel);
+            std::vector<GrepMatch> overlay_matches;
+            auto ost = grep_v2_streaming(abs_path, vq.pattern, live_opts, nullptr, &overlay_matches);
+            if (ost.lines_matched > 0) {
+              merged_counts[rel] += ost.lines_matched;
+              exact_lines_matched += ost.lines_matched;
+              for (auto& om : overlay_matches) {
+                om.path = rel;
+                matches.push_back(std::move(om));
+              }
+            }
+          }
+        };
+
+        scan_overlay_set(dirty_files_);
+        scan_overlay_set(created_files_);
+      }
+
+      total.lines_matched = exact_lines_matched;
     } else {
       if (targets.empty()) {
         targets.push_back({workspace_root_, ""});
       }
       for (const auto& tp : targets) {
-        auto st = grep_v2_streaming(tp.abs_path, pattern, sopts, nullptr, &matches);
+        auto st = grep_v2_streaming(tp.abs_path, vq.pattern, sopts, nullptr, &matches);
         total.files_scanned += st.files_scanned;
         total.files_matched += st.files_matched;
         total.lines_matched += st.lines_matched;
@@ -922,22 +1837,30 @@ class WorkspaceEngine {
         total.file_counts.insert(total.file_counts.end(),
                                  std::make_move_iterator(st.file_counts.begin()),
                                  std::make_move_iterator(st.file_counts.end()));
+        if (matches.size() > retain_cap * 2) {
+          std::sort(matches.begin(), matches.end(), [](const GrepMatch& a, const GrepMatch& b) {
+            if (a.path != b.path) return a.path < b.path;
+            return a.line_no < b.line_no;
+          });
+          matches.resize(retain_cap);
+        }
+      }
+      merged_counts.reserve(total.file_counts.size());
+      for (const auto& kv : total.file_counts) {
+        merged_counts[to_relative_path(kv.first)] += kv.second;
+      }
+      for (auto& m : matches) {
+        m.path = to_relative_path(m.path);
       }
     }
 
     const double elapsed_us = std::chrono::duration<double, std::micro>(Clock::now() - t0).count();
 
-    // Normalize all paths to relative workspace paths and merge file counts
-    std::unordered_map<std::string, size_t> merged_counts;
-    merged_counts.reserve(total.file_counts.size());
-    for (const auto& kv : total.file_counts) {
-      merged_counts[to_relative_path(kv.first)] += kv.second;
-    }
     std::vector<std::pair<std::string, size_t>> sorted_files;
     sorted_files.reserve(merged_counts.size());
     bool trunc_per_file = false;
     for (const auto& kv : merged_counts) {
-      if (kv.second > static_cast<size_t>(max_per_file)) trunc_per_file = true;
+      if (kv.second > static_cast<size_t>(vq.max_per_file)) trunc_per_file = true;
       sorted_files.emplace_back(kv.first, kv.second);
     }
     std::sort(sorted_files.begin(), sorted_files.end(), [](const auto& a, const auto& b) {
@@ -945,35 +1868,22 @@ class WorkspaceEngine {
       return a.first < b.first;
     });
 
-    for (auto& m : matches) {
-      m.path = to_relative_path(m.path);
-    }
     std::sort(matches.begin(), matches.end(), [](const GrepMatch& a, const GrepMatch& b) {
       if (a.path != b.path) return a.path < b.path;
       return a.line_no < b.line_no;
     });
 
     const size_t total_available = matches.size();
-    const size_t start_idx = std::min<size_t>(static_cast<size_t>(offset), total_available);
-    const size_t end_idx = std::min<size_t>(start_idx + static_cast<size_t>(max_results), total_available);
+    const size_t start_idx = std::min<size_t>(static_cast<size_t>(vq.offset), total_available);
+    const size_t end_idx = std::min<size_t>(start_idx + static_cast<size_t>(vq.max_results), total_available);
     const bool has_more = end_idx < total_available;
-    const bool trunc_max_results = has_more || (offset > 0 && (end_idx - start_idx) < total_available);
+    const bool trunc_max_results = has_more || (vq.offset > 0 && (end_idx - start_idx) < total_available);
 
-    auto line_was_truncated = [max_line_chars](const std::string& s) noexcept {
-      return s.size() >= static_cast<size_t>(max_line_chars) && s.ends_with("...");
-    };
     bool trunc_line_chars = false;
-    for (size_t i = start_idx; i < end_idx && !trunc_line_chars; ++i) {
-      const auto& m = matches[i];
-      if (line_was_truncated(m.line)) {
+    for (size_t i = start_idx; i < end_idx; ++i) {
+      if (matches[i].line_truncated) {
         trunc_line_chars = true;
         break;
-      }
-      for (const auto& b : m.before) {
-        if (line_was_truncated(b)) { trunc_line_chars = true; break; }
-      }
-      for (const auto& a : m.after) {
-        if (line_was_truncated(a)) { trunc_line_chars = true; break; }
       }
     }
 
@@ -982,8 +1892,12 @@ class WorkspaceEngine {
                            trunc_max_results || trunc_per_file || trunc_line_chars;
 
     Value res = Value::object();
-    res.set("pattern", pattern);
+    res.set("workspace", workspace_root_);
+    res.set("pattern", vq.pattern);
     res.set("mode_used", mode_used);
+    if (!fallback_reason.empty()) {
+      res.set("fallback_reason", fallback_reason);
+    }
     res.set("total_matches", total.lines_matched);
     res.set("total_files", sorted_files.size());
     res.set("returned_matches", returned_count);
@@ -995,14 +1909,19 @@ class WorkspaceEngine {
     if (trunc_line_chars) trunc_by.push("max_line_chars");
     res.set("truncated_by", std::move(trunc_by));
 
-    if (has_more) {
+    constexpr size_t kMaxOffset = 100000;
+    const bool can_paginate_next = has_more && (end_idx <= kMaxOffset);
+    if (can_paginate_next) {
       res.set("next_offset", end_idx);
     }
     if (truncated) {
-      if (has_more) {
+      if (can_paginate_next) {
         res.set("hint",
                 "Pass offset=" + std::to_string(end_idx) +
                     " for the next page, or narrow with path/glob/word.");
+      } else if (has_more) {
+        res.set("hint",
+                "Pagination limit (offset 100000) reached; narrow with path, glob, or word filters.");
       } else if (trunc_per_file) {
         res.set("hint", "Increase max_per_file or filter to a specific file from top_files.");
       } else if (trunc_line_chars) {
@@ -1011,7 +1930,9 @@ class WorkspaceEngine {
         res.set("hint", "Narrow the search with path, glob, or word filters.");
       }
     }
+    res.set("freshness_us", freshness_us);
     res.set("elapsed_us", elapsed_us);
+    res.set("total_us", freshness_us + elapsed_us);
 
     Value top_files = Value::array();
     const size_t top_n = std::min<size_t>(20, sorted_files.size());
@@ -1023,31 +1944,229 @@ class WorkspaceEngine {
     }
     res.set("top_files", std::move(top_files));
 
-    Value marr = Value::array();
-    for (size_t i = start_idx; i < end_idx; ++i) {
-      const auto& m = matches[i];
-      Value mo = Value::object();
-      mo.set("path", m.path);
-      mo.set("line", m.line_no);
-      mo.set("text", m.line);
-      if (context_lines > 0) {
-        Value barr = Value::array();
-        for (const auto& s : m.before) barr.push(s);
-        mo.set("before", std::move(barr));
-        Value aarr = Value::array();
-        for (const auto& s : m.after) aarr.push(s);
-        mo.set("after", std::move(aarr));
+    // Token-compact grouped-by-file response: files: [{path, count, matches: [{line, text, before?, after?}]}]
+    Value files_arr = Value::array();
+    size_t idx = start_idx;
+    while (idx < end_idx) {
+      const std::string& cur_path = matches[idx].path;
+      Value fobj = Value::object();
+      fobj.set("path", cur_path);
+      const auto cnt_it = merged_counts.find(cur_path);
+      const size_t file_total_count = (cnt_it != merged_counts.end()) ? cnt_it->second : 0;
+      fobj.set("count", file_total_count);
+
+      Value marr = Value::array();
+      while (idx < end_idx && matches[idx].path == cur_path) {
+        const auto& m = matches[idx];
+        Value mo = Value::object();
+        mo.set("line", m.line_no);
+        mo.set("text", m.line);
+        if (vq.context_lines > 0) {
+          Value barr = Value::array();
+          for (const auto& s : m.before) barr.push(s);
+          mo.set("before", std::move(barr));
+          Value aarr = Value::array();
+          for (const auto& s : m.after) aarr.push(s);
+          mo.set("after", std::move(aarr));
+        }
+        marr.push(std::move(mo));
+        ++idx;
       }
-      marr.push(std::move(mo));
+      fobj.set("matches", std::move(marr));
+      files_arr.push(std::move(fobj));
     }
-    res.set("matches", std::move(marr));
+    res.set("files", std::move(files_arr));
     return res;
   }
 
+ private:
+  std::string workspace_root_;
+  size_t slot_id_ = 0;
+  std::string active_snapshot_path_;
+  std::unique_ptr<GrepV2Session> session_;
+  FreshnessState freshness_;
+  std::unordered_set<std::string> base_files_;
+  std::unordered_set<std::string> dirty_files_;
+  std::unordered_set<std::string> created_files_;
+  std::unordered_set<std::string> deleted_files_;
+  bool known_stale_ = false;
+  bool needs_reconcile_ = false;
+  size_t rebuild_count_ = 0;
+  Clock::time_point indexed_at_{};
+  Clock::time_point last_freshness_check_{};
+  size_t files_indexed_ = 0;
+  size_t bytes_indexed_ = 0;
+  size_t index_bytes_ = 0;
+  double build_ms_ = 0.0;
+};
+
+// ============================================================================
+// WorkspaceManager: LRU cache of WorkspaceEngines + sandbox enforcement
+// ============================================================================
+enum class SandboxMode {
+  Global,
+  SingleRoot,
+  MultiRoot,
+};
+
+const char* sandbox_mode_name(SandboxMode mode) noexcept {
+  switch (mode) {
+    case SandboxMode::Global: return "global";
+    case SandboxMode::SingleRoot: return "single_root";
+    case SandboxMode::MultiRoot: return "multi_root";
+  }
+  return "global";
+}
+
+class WorkspaceManager {
+ public:
+  WorkspaceManager(SandboxMode mode,
+                   std::string default_root,
+                   std::vector<std::string> allowed_roots,
+                   size_t max_workspaces)
+      : sandbox_mode_(mode),
+        default_root_(std::move(default_root)),
+        allowed_roots_(std::move(allowed_roots)),
+        max_workspaces_(std::clamp<size_t>(max_workspaces, 1, kMaxWorkspaceSlots)) {}
+
+  ~WorkspaceManager() {
+    cache_map_.clear();
+    lru_list_.clear();
+    cleanup_temp_dir_signal_safe();
+  }
+
+  WorkspaceManager(const WorkspaceManager&) = delete;
+  WorkspaceManager& operator=(const WorkspaceManager&) = delete;
+
+  std::string resolve_workspace_root(
+      std::optional<std::string_view> workspace_arg,
+      std::optional<std::string_view> relative_base = std::nullopt) const {
+    const std::string_view base = (relative_base.has_value() && !relative_base->empty())
+        ? *relative_base
+        : std::string_view(default_root_);
+    if (!workspace_arg.has_value() || workspace_arg->empty()) {
+      return std::string(base);
+    }
+    if (workspace_arg->find('\0') != std::string_view::npos) {
+      throw std::invalid_argument("Invalid 'workspace' containing NUL byte");
+    }
+
+    std::filesystem::path input(*workspace_arg);
+    std::filesystem::path combined = input.is_absolute()
+        ? input
+        : (std::filesystem::path(base) / input);
+
+    const std::string canon = canonicalize_existing_directory(combined.string(), "Workspace");
+
+    if (sandbox_mode_ != SandboxMode::Global) {
+      bool allowed = false;
+      for (const auto& root : allowed_roots_) {
+        if (is_path_within(canon, root)) {
+          allowed = true;
+          break;
+        }
+      }
+      if (!allowed) {
+        throw std::invalid_argument(
+            "Workspace escapes allowed roots: " + std::string(*workspace_arg));
+      }
+    }
+    return canon;
+  }
+
+  WorkspaceEngine& get_or_create_workspace(const std::string& canon) {
+    if (auto it = cache_map_.find(canon); it != cache_map_.end()) {
+      lru_list_.splice(lru_list_.begin(), lru_list_, it->second);
+      return *(it->second->second);
+    }
+
+    while (lru_list_.size() >= max_workspaces_) {
+      auto& back = lru_list_.back();
+      cache_map_.erase(back.first);
+      lru_list_.pop_back();  // Destroys WorkspaceEngine, unlinks snapshot, frees slot!
+    }
+
+    const size_t slot_id = allocate_slot();
+    auto eng = std::make_unique<WorkspaceEngine>(canon, slot_id);
+    lru_list_.emplace_front(canon, std::move(eng));
+    cache_map_[canon] = lru_list_.begin();
+    return *(lru_list_.front().second);
+  }
+
+  WorkspaceEngine& resolve_workspace(
+      std::optional<std::string_view> workspace_arg,
+      std::optional<std::string_view> relative_base = std::nullopt) {
+    return get_or_create_workspace(resolve_workspace_root(workspace_arg, relative_base));
+  }
+
   Value handle_search(const Value& args) {
-    return run_single_search(args, /*max_results=*/50, /*max_per_file=*/10,
-                             /*max_line_chars=*/300, /*mode=*/"auto",
-                             /*skip_freshness_check=*/false);
+    // Validate query args and target paths BEFORE touching or evicting the LRU workspace cache.
+    const ValidatedSearchArgs vq = validate_search_query_args(
+        args, /*max_results=*/50, /*max_per_file=*/10, /*max_line_chars=*/300, /*mode=*/"auto");
+    const std::string canon = resolve_workspace_root(extract_optional_workspace(args));
+    std::vector<ResolvedPath> targets = resolve_search_targets(canon, vq.raw_paths);
+    auto& eng = get_or_create_workspace(canon);
+    return eng.execute_validated_search(vq, std::move(targets), /*skip_freshness_check=*/false);
+  }
+
+  Value handle_files(const Value& args) {
+    // Validate ALL arguments and target path BEFORE touching or evicting the LRU cache.
+    const auto t0 = Clock::now();
+    const ValidatedFilesArgs vf = validate_files_args(args);
+    const std::string canon = resolve_workspace_root(extract_optional_workspace(args));
+    const ResolvedPath target = resolve_workspace_path_for_root(canon, vf.raw_path);
+
+    if (!vf.include_ignored) {
+      if (auto it = cache_map_.find(canon); it != cache_map_.end() && it->second->second->has_session()) {
+        lru_list_.splice(lru_list_.begin(), lru_list_, it->second);
+        return it->second->second->handle_validated_files(vf, target, t0);
+      }
+    }
+    // include_ignored=true or uncached workspace: stream directly without populating/evicting LRU!
+    return run_streaming_files_for_root(canon, vf, target, t0);
+  }
+
+  Value handle_index_status(const Value& args) {
+    bool rebuild = false;
+    if (const Value* v = args.get("rebuild")) {
+      if (!v->is_bool()) throw std::invalid_argument("'rebuild' must be a boolean");
+      rebuild = v->as_bool();
+    }
+
+    const std::string target_canon = resolve_workspace_root(extract_optional_workspace(args));
+
+    Value target_summary;
+    if (rebuild) {
+      auto& eng = get_or_create_workspace(target_canon);
+      eng.ensure_fresh_index(true);
+      target_summary = eng.build_status_summary(/*check_disk=*/true, /*force_stale_check=*/true);
+    } else if (auto it = cache_map_.find(target_canon); it != cache_map_.end()) {
+      target_summary = it->second->second->build_status_summary(/*check_disk=*/true, /*force_stale_check=*/true);
+    } else {
+      // Read-only status on an uncached workspace must NOT populate or evict the LRU cache!
+      target_summary = build_uncached_status_summary(target_canon);
+    }
+
+    Value res = target_summary;
+    res.set("default_root", default_root_);
+    res.set("sandbox_mode", sandbox_mode_name(sandbox_mode_));
+
+    Value roots = Value::array();
+    for (const auto& r : allowed_roots_) roots.push(r);
+    res.set("allowed_roots", std::move(roots));
+
+    Value cached = Value::array();
+    for (auto& entry : lru_list_) {
+      if (entry.first == target_canon) {
+        // Reuse already-computed target summary instead of double-stat'ing freshness.
+        cached.push(target_summary);
+      } else {
+        // Non-target cached workspaces return cached metadata only (no cross-repo stat sweeps).
+        cached.push(entry.second->build_status_summary(/*check_disk=*/false, /*force_stale_check=*/false));
+      }
+    }
+    res.set("cached_workspaces", std::move(cached));
+    return res;
   }
 
   Value handle_search_batch(const Value& args) {
@@ -1070,33 +2189,68 @@ class WorkspaceEngine {
       throw std::invalid_argument("'mode' must be one of 'auto', 'indexed', or 'live'");
     }
 
-    // Check freshness & warm the index ONCE per batch call (NOT per query inside the batch!)
-    if (shared_mode != "live") {
-      bool any_indexed = false;
-      for (const auto& q : queries) {
-        if (!q.is_object()) continue;
-        const Value* inc = q.get("include_ignored");
-        const bool inc_ign = (inc && inc->is_bool() && inc->as_bool());
-        const Value* qm = q.get("mode");
-        const std::string m = (qm && qm->is_string()) ? qm->as_string() : shared_mode;
-        if (m == "indexed" || (m == "auto" && !inc_ign)) {
-          any_indexed = true;
-          break;
-        }
-      }
-      if (any_indexed) ensure_fresh_index(false);
+    const auto batch_ws_arg = extract_optional_workspace(args);
+    std::optional<std::string> batch_ws_canon;
+    if (batch_ws_arg.has_value()) {
+      batch_ws_canon = resolve_workspace_root(batch_ws_arg);
     }
 
     const auto t0 = Clock::now();
+    std::unordered_set<std::string> freshness_checked;
+    std::unordered_map<std::string, std::string> freshness_errors;
+    double total_freshness_us = 0.0;
     Value results = Value::array();
+
     for (const auto& q : queries) {
       try {
         if (!q.is_object()) {
           throw std::invalid_argument("Each entry in 'queries' must be an object");
         }
-        results.push(run_single_search(q, /*max_results=*/20, /*max_per_file=*/5,
-                                       shared_max_line_chars, shared_mode,
-                                       /*skip_freshness_check=*/true));
+        // Validate ALL query arguments BEFORE resolving workspace / touching LRU / building index!
+        const ValidatedSearchArgs vq = validate_search_query_args(
+            q, /*max_results=*/20, /*max_per_file=*/5, shared_max_line_chars, shared_mode);
+        const auto query_ws_arg = extract_optional_workspace(q);
+        const std::optional<std::string_view> rel_base =
+            batch_ws_canon.has_value()
+                ? std::optional<std::string_view>(*batch_ws_canon)
+                : std::nullopt;
+        const std::string eff_canon = resolve_workspace_root(query_ws_arg, rel_base);
+        std::vector<ResolvedPath> targets = resolve_search_targets(eff_canon, vq.raw_paths);
+
+        WorkspaceEngine& eng = get_or_create_workspace(eff_canon);
+
+        double q_freshness_us = 0.0;
+        std::string q_fallback_reason;
+        if (vq.use_indexed) {
+          if (auto err_it = freshness_errors.find(eff_canon); err_it != freshness_errors.end()) {
+            if (vq.mode == "auto") {
+              q_fallback_reason = err_it->second;
+            } else {
+              throw std::runtime_error(err_it->second);
+            }
+          } else if (!freshness_checked.contains(eff_canon) || !eng.has_session()) {
+            const auto tf0 = Clock::now();
+            try {
+              eng.ensure_fresh_index(false);
+              freshness_checked.insert(eff_canon);
+            } catch (const std::exception& e) {
+              freshness_errors[eff_canon] = e.what();
+              if (vq.mode == "auto") {
+                q_fallback_reason = e.what();
+              } else {
+                q_freshness_us = std::chrono::duration<double, std::micro>(Clock::now() - tf0).count();
+                total_freshness_us += q_freshness_us;
+                throw;
+              }
+            }
+            q_freshness_us = std::chrono::duration<double, std::micro>(Clock::now() - tf0).count();
+            total_freshness_us += q_freshness_us;
+          }
+        }
+
+        results.push(eng.execute_validated_search(
+            vq, std::move(targets), /*skip_freshness_check=*/true,
+            q_freshness_us, std::move(q_fallback_reason)));
       } catch (const std::exception& e) {
         Value err_obj = Value::object();
         std::string pat;
@@ -1113,6 +2267,7 @@ class WorkspaceEngine {
     const double elapsed_us = std::chrono::duration<double, std::micro>(Clock::now() - t0).count();
 
     Value res = Value::object();
+    res.set("freshness_us", total_freshness_us);
     res.set("elapsed_us", elapsed_us);
     res.set("query_count", queries.size());
     res.set("results", std::move(results));
@@ -1120,16 +2275,23 @@ class WorkspaceEngine {
   }
 
  private:
-  std::string workspace_root_;
-  std::string active_snapshot_path_;
-  std::unique_ptr<GrepV2Session> session_;
-  FreshnessState freshness_;
-  Clock::time_point indexed_at_{};
-  Clock::time_point last_freshness_check_{};
-  size_t files_indexed_ = 0;
-  size_t bytes_indexed_ = 0;
-  size_t index_bytes_ = 0;
-  double build_ms_ = 0.0;
+  size_t allocate_slot() const {
+    for (size_t i = 0; i < kMaxWorkspaceSlots; ++i) {
+      if (!g_slot_active[i].load(std::memory_order_acquire)) {
+        return i;
+      }
+    }
+    throw std::runtime_error("Internal error: no free workspace snapshot slots available");
+  }
+
+  SandboxMode sandbox_mode_;
+  std::string default_root_;
+  std::vector<std::string> allowed_roots_;
+  size_t max_workspaces_;
+
+  using CacheEntry = std::pair<std::string, std::unique_ptr<WorkspaceEngine>>;
+  std::list<CacheEntry> lru_list_;
+  std::unordered_map<std::string, std::list<CacheEntry>::iterator> cache_map_;
 };
 
 void send_json(const Value& msg) {
@@ -1175,10 +2337,23 @@ bool is_valid_rpc_id(const Value* id_ptr) noexcept {
   return id_ptr->is_string() || id_ptr->is_int() || id_ptr->is_null();
 }
 
+int parse_cli_int(std::string_view val, const char* flag) {
+  int out = 0;
+  auto [ptr, ec] = std::from_chars(val.data(), val.data() + val.size(), out);
+  if (ec != std::errc{} || ptr != val.data() + val.size()) {
+    throw std::invalid_argument(std::string("Invalid integer for ") + flag + ": " + std::string(val));
+  }
+  return out;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) try {
-  std::string workspace_root = ".";
+  bool allow_any = false;
+  size_t max_workspaces = kDefaultMaxWorkspaces;
+  std::vector<std::string> positional_roots;
+  std::vector<std::string> flag_roots;
+
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
     if (a == "-V" || a == "--version") {
@@ -1187,12 +2362,90 @@ int main(int argc, char** argv) try {
     } else if (a == "-h" || a == "--help") {
       usage(argv[0]);
       return 0;
+    } else if (a == "--allow-any") {
+      allow_any = true;
+    } else if (a == "--allow-root") {
+      if (i + 1 >= argc) {
+        std::fprintf(stderr, "sup-mcp: missing value for --allow-root\n");
+        usage(argv[0]);
+        return 2;
+      }
+      flag_roots.emplace_back(argv[++i]);
+    } else if (a.rfind("--allow-root=", 0) == 0) {
+      std::string v = a.substr(13);
+      if (v.empty()) {
+        std::fprintf(stderr, "sup-mcp: empty value for --allow-root\n");
+        usage(argv[0]);
+        return 2;
+      }
+      flag_roots.push_back(std::move(v));
+    } else if (a == "--max-workspaces") {
+      if (i + 1 >= argc) {
+        std::fprintf(stderr, "sup-mcp: missing value for --max-workspaces\n");
+        usage(argv[0]);
+        return 2;
+      }
+      int n = parse_cli_int(argv[++i], "--max-workspaces");
+      if (n < 1 || n > static_cast<int>(kMaxWorkspaceSlots)) {
+        throw std::invalid_argument(
+            "--max-workspaces must be between 1 and " +
+            std::to_string(kMaxWorkspaceSlots) + " (got " + std::to_string(n) + ")");
+      }
+      max_workspaces = static_cast<size_t>(n);
+    } else if (a.rfind("--max-workspaces=", 0) == 0) {
+      int n = parse_cli_int(std::string_view(a).substr(17), "--max-workspaces");
+      if (n < 1 || n > static_cast<int>(kMaxWorkspaceSlots)) {
+        throw std::invalid_argument(
+            "--max-workspaces must be between 1 and " +
+            std::to_string(kMaxWorkspaceSlots) + " (got " + std::to_string(n) + ")");
+      }
+      max_workspaces = static_cast<size_t>(n);
     } else if (!a.empty() && a[0] == '-') {
       std::fprintf(stderr, "sup-mcp: unknown option '%s'\n", a.c_str());
       usage(argv[0]);
       return 2;
     } else {
-      workspace_root = a;
+      positional_roots.push_back(std::move(a));
+    }
+  }
+
+  SandboxMode sandbox_mode = SandboxMode::Global;
+  std::string default_root;
+  std::vector<std::string> allowed_roots;
+
+  if (allow_any) {
+    if (!flag_roots.empty()) {
+      throw std::invalid_argument("Cannot combine --allow-any with --allow-root");
+    }
+    if (positional_roots.size() > 1) {
+      throw std::invalid_argument("--allow-any accepts at most one optional default_root");
+    }
+    sandbox_mode = SandboxMode::Global;
+    default_root = canonicalize_existing_directory(
+        positional_roots.empty() ? std::string(".") : positional_roots[0],
+        "Default workspace root");
+  } else {
+    std::vector<std::string> raw_roots;
+    raw_roots.reserve(positional_roots.size() + flag_roots.size());
+    for (auto& r : positional_roots) raw_roots.push_back(std::move(r));
+    for (auto& r : flag_roots) raw_roots.push_back(std::move(r));
+
+    if (raw_roots.empty()) {
+      default_root = canonicalize_existing_directory(".", "Default workspace root");
+      allowed_roots.push_back(default_root);
+      sandbox_mode = SandboxMode::SingleRoot;
+    } else {
+      std::unordered_set<std::string> seen;
+      for (const auto& r : raw_roots) {
+        std::string canon = canonicalize_existing_directory(r, "Workspace root");
+        if (seen.insert(canon).second) {
+          allowed_roots.push_back(std::move(canon));
+        }
+      }
+      default_root = allowed_roots.front();
+      sandbox_mode = (allowed_roots.size() == 1)
+          ? SandboxMode::SingleRoot
+          : SandboxMode::MultiRoot;
     }
   }
 
@@ -1200,8 +2453,10 @@ int main(int argc, char** argv) try {
   init_private_temp_dir();
   std::signal(SIGINT, signal_handler);
   std::signal(SIGTERM, signal_handler);
+  std::signal(SIGHUP, signal_handler);
 
-  WorkspaceEngine engine(workspace_root);
+  WorkspaceManager manager(sandbox_mode, std::move(default_root),
+                           std::move(allowed_roots), max_workspaces);
 
   std::ios::sync_with_stdio(false);
   std::cin.tie(nullptr);
@@ -1308,13 +2563,13 @@ int main(int argc, char** argv) try {
       try {
         Value tool_out;
         if (tool_name == "sup_search") {
-          tool_out = engine.handle_search(tool_args);
+          tool_out = manager.handle_search(tool_args);
         } else if (tool_name == "sup_search_batch") {
-          tool_out = engine.handle_search_batch(tool_args);
+          tool_out = manager.handle_search_batch(tool_args);
         } else if (tool_name == "sup_files") {
-          tool_out = engine.handle_files(tool_args);
+          tool_out = manager.handle_files(tool_args);
         } else {
-          tool_out = engine.handle_index_status(tool_args);
+          tool_out = manager.handle_index_status(tool_args);
         }
         send_json(make_rpc_result(*id_ptr, make_tool_response(splm::json::dump(tool_out), false)));
       } catch (const std::exception& e) {

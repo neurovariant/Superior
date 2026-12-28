@@ -1,11 +1,26 @@
 #pragma once
 
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace splm::fast {
+
+// 4-bit mask identifying per-directory ignore files encountered during directory scans:
+//   bit 0: .gitignore
+//   bit 1: .ignore
+//   bit 2: .rgignore
+//   bit 3: .supignore
+inline uint8_t ignore_file_mask(std::string_view name) noexcept {
+  if (name.empty() || name[0] != '.') return 0;
+  if (name == ".gitignore") return 1u << 0;
+  if (name == ".ignore") return 1u << 1;
+  if (name == ".rgignore") return 1u << 2;
+  if (name == ".supignore") return 1u << 3;
+  return 0;
+}
 
 // Match a POSIX/gitignore-style glob pattern against `text`.
 // Supports:
@@ -54,18 +69,42 @@ std::string normalize_canon_dir(const std::string& path);
 std::vector<std::string> deduplicate_paths(const std::vector<std::string>& paths);
 
 // Walk UP parent directories from `canonical(start_dir)` until finding `.git`
-// (also loading `.git/info/exclude` if present) or hitting filesystem root,
-// chaining ancestor `.gitignore` files from outermost -> innermost, then loading
-// `start_dir/.gitignore` if present. Returns nullptr if no rules are loaded.
-std::shared_ptr<const GitignoreNode> load_root_gitignore(const std::string& start_dir,
-                                                         std::string* start_canon_out = nullptr);
+// or hitting filesystem root, building one unified ignore hierarchy from outermost
+// to innermost (later rule wins):
+//   1. Global gitignore (only inside `.git`: `core.excludesFile` from
+//      `$XDG_CONFIG_HOME/git/config` / `$HOME/.gitconfig`, else `$XDG_CONFIG_HOME/git/ignore`
+//      or `$HOME/.config/git/ignore`, anchored to repo root)
+//   2. Git `info/exclude` (supports both `.git/` dir and worktree/submodule `.git` regular
+//      file with `gitdir:` + `commondir`, anchored to repo root)
+//   3. Per-directory ignore files in precedence order:
+//      `.gitignore` -> `.ignore` -> `.rgignore` -> `.supignore`
+// Outside a `.git` repo, ancestor directories above `start_dir` are NOT consulted.
+// If `loaded_files_out` is non-null, appends canonical/absolute paths of every existing
+// regular ignore/config file inspected so callers (e.g. `sup-mcp`) can track freshness
+// without duplicating discovery logic.
+// If `watched_dirs_out` is non-null, appends ancestor directories from `git_dir_root` down
+// to `start_dir`, `<gitdir>/info` / `<commondir>/info`, and `$XDG_CONFIG_HOME/git`
+// (or `$HOME/.config/git`) so callers can detect newly created ignore files in those dirs.
+// If `candidate_files_out` is non-null, appends every candidate global/git config or ignore
+// file path consulted (even if currently absent on disk) so callers can detect creation.
+std::shared_ptr<const GitignoreNode> load_root_gitignore(
+    const std::string& start_dir,
+    std::string* start_canon_out = nullptr,
+    std::vector<std::string>* loaded_files_out = nullptr,
+    std::vector<std::string>* watched_dirs_out = nullptr,
+    std::vector<std::string>* candidate_files_out = nullptr);
 
-// Fast openat(dirfd, ".gitignore", O_RDONLY | O_CLOEXEC).
-// Returns `parent` unchanged on ENOENT or if file has no active rules.
+// Fast openat(dirfd, ..., O_RDONLY | O_CLOEXEC | O_NOFOLLOW) for `.gitignore`, `.ignore`,
+// `.rgignore`, and `.supignore`, merged in precedence order into ONE `GitignoreNode`.
+// Only files whose bit is set in `present_mask` (see `ignore_file_mask()`) are opened.
+// Returns `parent` unchanged if `present_mask == 0`, no files exist, or no active rules are parsed.
+// If `loaded_files_out` is non-null, appends paths of every existing regular ignore file found.
 std::shared_ptr<const GitignoreNode> load_child_gitignore(
     const std::shared_ptr<const GitignoreNode>& parent,
     int dirfd,
-    const std::string& canon_dir_path);
+    const std::string& canon_dir_path,
+    uint8_t present_mask = 0x0Fu,
+    std::vector<std::string>* loaded_files_out = nullptr);
 
 // Ordered glob filter for `-g` / `--glob` flags (ripgrep semantics: last matching rule wins;
 // if any positive glob is present, unmatched files are excluded).

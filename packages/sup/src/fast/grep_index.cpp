@@ -661,6 +661,16 @@ std::vector<std::string> enumerate_files(const std::string& root_dir,
     return out;
   };
 
+  struct RawEntry {
+    uint32_t off;
+    uint32_t len;
+    bool is_dir;
+  };
+  std::vector<RawEntry> raw_entries;
+  std::vector<char> name_pool;
+  raw_entries.reserve(256);
+  name_pool.reserve(8192);
+
 #if defined(__APPLE__)
   struct attrlist al{};
   al.bitmapcount = ATTR_BIT_MAP_COUNT;
@@ -675,7 +685,6 @@ std::vector<std::string> enumerate_files(const std::string& root_dir,
     const std::string& dp = item.path;
     const int open_flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC | (item.is_root ? 0 : O_NOFOLLOW);
 
-#if defined(__APPLE__)
     int dirfd = ::open(dp.c_str(), open_flags);
     if (dirfd < 0) {
       if (opts.snapshot) throw std::runtime_error("Cannot read directory: " + dp);
@@ -688,10 +697,14 @@ std::vector<std::string> enumerate_files(const std::string& root_dir,
         continue;
       }
     }
-    std::shared_ptr<const GitignoreNode> cur_gi = item.gi;
-    if (use_gitignore && !item.is_root) {
-      cur_gi = load_child_gitignore(cur_gi, dirfd, item.canon);
-    }
+
+    raw_entries.clear();
+    name_pool.clear();
+    uint8_t present_mask = 0;
+    DIR* d = nullptr;
+    int active_fd = dirfd;
+
+#if defined(__APPLE__)
     bool bulk_failed = false;
     bool any_bulk = false;
     for (;;) {
@@ -704,6 +717,7 @@ std::vector<std::string> enumerate_files(const std::string& root_dir,
         ::close(dirfd);
         if (opts.snapshot) throw std::runtime_error("Cannot enumerate directory: " + dp);
         dirfd = -1;
+        active_fd = -1;
         break;
       }
       if (cnt == 0) break;
@@ -734,9 +748,15 @@ std::vector<std::string> enumerate_files(const std::string& root_dir,
         p += rec_len;
 
         if (!nm || nm[0] == '\0') continue;
+        const size_t slen = (attr_nlen > 0 && nm[attr_nlen - 1] == '\0')
+                                ? static_cast<size_t>(attr_nlen - 1)
+                                : std::strlen(nm);
         if (nm[0] == '.') {
+          if (use_gitignore && !item.is_root) {
+            present_mask |= ignore_file_mask(std::string_view(nm, slen));
+          }
           if (nm[1] == '\0' || (nm[1] == '.' && nm[2] == '\0')) continue;
-          if (std::strcmp(nm, ".git") == 0) continue;
+          if (slen == 4 && std::memcmp(nm, ".git", 4) == 0) continue;
           if (skip_hidden) continue;
         }
         if (otype == VNON) {
@@ -749,112 +769,107 @@ std::vector<std::string> enumerate_files(const std::string& root_dir,
             throw std::runtime_error("Cannot identify file in " + dp);
           }
         }
-        const size_t slen = (attr_nlen > 0 && nm[attr_nlen - 1] == '\0')
-                                ? static_cast<size_t>(attr_nlen - 1)
-                                : std::strlen(nm);
+        if (otype == VDIR || otype == VREG) {
+          const uint32_t off = static_cast<uint32_t>(name_pool.size());
+          name_pool.insert(name_pool.end(), nm, nm + slen);
+          name_pool.push_back('\0');
+          raw_entries.push_back({off, static_cast<uint32_t>(slen), otype == VDIR});
+        }
+      }
+    }
+    if (bulk_failed) {
+      d = ::fdopendir(dirfd);
+      if (!d) {
+        ::close(dirfd);
+        if (opts.snapshot) throw std::runtime_error("Cannot read directory: " + dp);
+        continue;
+      }
+      dirfd = -1;
+      active_fd = ::dirfd(d);
+    }
+#else
+    d = ::fdopendir(dirfd);
+    if (!d) {
+      ::close(dirfd);
+      if (opts.snapshot) throw std::runtime_error("Cannot read directory: " + dp);
+      continue;
+    }
+    dirfd = -1;
+    active_fd = ::dirfd(d);
+#endif
+
+    if (d) {
+      for (;;) {
+        errno = 0;
+        struct dirent* ent = ::readdir(d);
+        if (!ent) {
+          if (errno && opts.snapshot) {
+            ::closedir(d);
+            throw std::runtime_error("Cannot enumerate directory: " + dp);
+          }
+          break;
+        }
+        const char* nm = ent->d_name;
+        const size_t slen = std::strlen(nm);
+        if (nm[0] == '.') {
+          if (use_gitignore && !item.is_root) {
+            present_mask |= ignore_file_mask(std::string_view(nm, slen));
+          }
+          if (nm[1] == '\0' || (nm[1] == '.' && nm[2] == '\0')) continue;
+          if (slen == 4 && std::memcmp(nm, ".git", 4) == 0) continue;
+          if (skip_hidden) continue;
+        }
+        unsigned char dtype = ent->d_type;
+        if (dtype == DT_UNKNOWN) {
+          struct stat st{};
+          if (::fstatat(active_fd, nm, &st, AT_SYMLINK_NOFOLLOW) == 0) {
+            if (S_ISDIR(st.st_mode)) dtype = DT_DIR;
+            else if (S_ISREG(st.st_mode)) dtype = DT_REG;
+          } else if (opts.snapshot) {
+            ::closedir(d);
+            throw std::runtime_error("Cannot identify file in " + dp);
+          }
+        }
+        if (dtype == DT_DIR || dtype == DT_REG) {
+          const uint32_t off = static_cast<uint32_t>(name_pool.size());
+          name_pool.insert(name_pool.end(), nm, nm + slen);
+          name_pool.push_back('\0');
+          raw_entries.push_back({off, static_cast<uint32_t>(slen), dtype == DT_DIR});
+        }
+      }
+    }
+
+    if (active_fd >= 0) {
+      std::shared_ptr<const GitignoreNode> cur_gi = item.gi;
+      if (use_gitignore && !item.is_root && present_mask != 0) {
+        cur_gi = load_child_gitignore(cur_gi, active_fd, item.canon, present_mask);
+      }
+      for (const auto& re : raw_entries) {
+        const char* nm = name_pool.data() + re.off;
+        const size_t slen = re.len;
         const std::string_view name_sv(nm, slen);
-        if (otype == VDIR) {
+        if (re.is_dir) {
           if (cur_gi && cur_gi->is_ignored(item.canon, name_sv, true)) continue;
           std::string child_rel = join_rel(item.rel_prefix, nm, slen);
           if (!glob_filter.empty() && glob_filter.should_skip_dir(child_rel, name_sv)) continue;
           child_rel.push_back('/');
           std::string child_canon = use_gitignore ? join(item.canon, nm, slen) : std::string{};
           q.push_back({join(dp, nm, slen), std::move(child_canon), std::move(child_rel), cur_gi, false});
-        } else if (otype == VREG) {
+        } else {
           if (cur_gi && cur_gi->is_ignored(item.canon, name_sv, false)) continue;
           if (!glob_filter.empty()) {
             std::string entry_rel = join_rel(item.rel_prefix, nm, slen);
             if (!glob_filter.match_file(entry_rel, name_sv)) continue;
           }
-          if (!is_output_file(dirfd, nm, slen)) {
+          if (!is_output_file(active_fd, nm, slen)) {
             files.push_back(join(dp, nm, slen));
           }
         }
       }
     }
-    if (!bulk_failed) {
-      if (dirfd >= 0) ::close(dirfd);
-      continue;
-    }
-    DIR* d = ::fdopendir(dirfd);
-    if (!d) {
-      ::close(dirfd);
-      if (opts.snapshot) throw std::runtime_error("Cannot read directory: " + dp);
-      continue;
-    }
-#else
-    int dirfd = ::open(dp.c_str(), open_flags);
-    if (dirfd < 0) {
-      if (opts.snapshot) throw std::runtime_error("Cannot read directory: " + dp);
-      continue;
-    }
-    {
-      struct stat dst{};
-      if (::fstat(dirfd, &dst) == 0 && !visited_dirs.insert({dst.st_dev, dst.st_ino}).second) {
-        ::close(dirfd);
-        continue;
-      }
-    }
-    std::shared_ptr<const GitignoreNode> cur_gi = item.gi;
-    if (use_gitignore && !item.is_root) {
-      cur_gi = load_child_gitignore(cur_gi, dirfd, item.canon);
-    }
-    DIR* d = ::fdopendir(dirfd);
-    if (!d) {
-      ::close(dirfd);
-      if (opts.snapshot) throw std::runtime_error("Cannot read directory: " + dp);
-      continue;
-    }
-#endif
-    const int dfd = ::dirfd(d);
-    for (;;) {
-      errno = 0;
-      struct dirent* ent = ::readdir(d);
-      if (!ent) {
-        if (errno && opts.snapshot) {
-          ::closedir(d);
-          throw std::runtime_error("Cannot enumerate directory: " + dp);
-        }
-        break;
-      }
-      const char* nm = ent->d_name;
-      if (nm[0] == '.') {
-        if (nm[1] == '\0' || (nm[1] == '.' && nm[2] == '\0')) continue;
-        if (std::strcmp(nm, ".git") == 0) continue;
-        if (skip_hidden) continue;
-      }
-      unsigned char dtype = ent->d_type;
-      if (dtype == DT_UNKNOWN) {
-        struct stat st{};
-        if (::fstatat(dfd, nm, &st, AT_SYMLINK_NOFOLLOW) == 0) {
-          if (S_ISDIR(st.st_mode)) dtype = DT_DIR;
-          else if (S_ISREG(st.st_mode)) dtype = DT_REG;
-        } else if (opts.snapshot) {
-          ::closedir(d);
-          throw std::runtime_error("Cannot identify file in " + dp);
-        }
-      }
-      const size_t slen = std::strlen(nm);
-      const std::string_view name_sv(nm, slen);
-      if (dtype == DT_DIR) {
-        if (cur_gi && cur_gi->is_ignored(item.canon, name_sv, true)) continue;
-        std::string child_rel = join_rel(item.rel_prefix, nm, slen);
-        if (!glob_filter.empty() && glob_filter.should_skip_dir(child_rel, name_sv)) continue;
-        child_rel.push_back('/');
-        std::string child_canon = use_gitignore ? join(item.canon, nm, slen) : std::string{};
-        q.push_back({join(dp, nm, slen), std::move(child_canon), std::move(child_rel), cur_gi, false});
-      } else if (dtype == DT_REG) {
-        if (cur_gi && cur_gi->is_ignored(item.canon, name_sv, false)) continue;
-        if (!glob_filter.empty()) {
-          std::string entry_rel = join_rel(item.rel_prefix, nm, slen);
-          if (!glob_filter.match_file(entry_rel, name_sv)) continue;
-        }
-        if (!is_output_file(dfd, nm, slen)) {
-          files.push_back(join(dp, nm, slen));
-        }
-      }
-    }
-    ::closedir(d);
+
+    if (d) ::closedir(d);
+    else if (dirfd >= 0) ::close(dirfd);
   }
 
   std::sort(files.begin(), files.end());
@@ -1014,6 +1029,17 @@ IndexStats build_index_v2(const std::string& root_dir,
         }
         size_t got = static_cast<size_t>(r0);
 
+        if (got == 0) {
+          ::close(fd);
+          continue;
+        }
+        // Skip binary files BEFORE enforcing the 64 MiB text-file snapshot limit so huge
+        // non-ignored binaries (e.g. weights, archives, media) do not abort workspace indexing.
+        if (opts.skip_binary && is_binary_prefix(fbuf.data(), got)) {
+          ::close(fd);
+          continue;
+        }
+
         if (got == kInitialRead) {
           struct stat st{};
           if (::fstat(fd, &st) != 0 || st.st_size < 0 || static_cast<uint64_t>(st.st_size) > kMaxFileBytes) {
@@ -1051,9 +1077,6 @@ IndexStats build_index_v2(const std::string& root_dir,
           }
         }
         ::close(fd);
-
-        if (got == 0) continue;
-        if (opts.skip_binary && is_binary_prefix(fbuf.data(), got)) continue;
 
         es.bytes += got;
         ++es.text_files;

@@ -2,6 +2,35 @@
 
 All notable changes to `Superior` are documented in this file.
 
+## [0.3.0] - 2026-12-28
+
+### Breaking Changes
+- **Unified CLI (`sup`):** Removed standalone `sup aot` / `sup-aot` binary — `sup index` now builds `SPLMIDX2 --snapshot` indexes by default and `sup -I <index>` runs the zero-dependency AOT neural-planned engine directly.
+- **Optional Metal GPU benchmark relocated:** Removed `sup gpu` dispatch and moved `sup-metal` to `benchmarks/metal/sup_metal.mm` behind `-DSUP_BUILD_BENCHMARKS=ON`.
+- **Safe default MCP sandbox:** Bare `sup mcp` (`sup-mcp`) now defaults to `single_root` sandbox mode restricted to the current working directory (`.`). Pass explicit root directories (`sup mcp /path/to/repoA /path/to/repoB`) for multi-root sandbox mode, or pass `--allow-any` explicitly for global developer mode.
+- **Compact MCP search schema:** `sup_search` and `sup_search_batch` now return matches grouped by file under `files: [{path, count, matches: [{line, text, before?, after?}]}]` instead of a flat `matches` array, eliminating repeated file paths.
+
+### Added
+- **Multi-workspace LRU `WorkspaceManager` (`sup-mcp`):** Caches up to `--max-workspaces N` (`1..32`, default `8`) warm in-memory `SPLMIDX2` snapshots with single-root, multi-root (`--allow-root`), and explicit global (`--allow-any`) modes plus per-call `workspace` switching.
+- **Incremental dirty-file overlay (`sup-mcp`):** File edits, creations (including new subdirectories), and deletions patch an in-memory overlay on top of the mmap snapshot without triggering a full reindex; reports `rebuild_count`, `overlay_dirty_files`, `overlay_created_files`, and `overlay_deleted_files` in `sup_index_status`.
+- **Search latency & fallback telemetry:** `sup_search` reports `freshness_us`, `elapsed_us`, and `total_us` (and `sup_search_batch` reports `freshness_us` and `elapsed_us`). In `mode="auto"`, snapshot build failures (e.g., >64 MiB non-binary text files) gracefully fall back to live streaming search with `mode_used="live"` and `fallback_reason`.
+- **Indexed CLI `--strip-root` & auto-stripping:** Added `--strip-root <dir>` and automatic root prefix stripping for `sup -I <index> -g <glob>` directory globs.
+
+### Fixed
+- Skip binary files (NUL byte in initial prefix) before enforcing the 64 MiB snapshot file size cap so large non-ignored binaries never abort workspace indexing.
+- Transactional freshness sync and `base_files_` tracking eliminate snapshot-vs-freshness double-counting and corrupted tracking state on failed rebuilds.
+- Bounded retained match/context memory (`offset + max_results`) while preserving deterministic `(path, line)` order and exact `total_matches` / `top_files`.
+- Track absent candidate ignore/config files and directories (`~/.gitconfig`, `$XDG_CONFIG_HOME/git/{config,ignore}`, `<gitdir>/info/exclude`) so creating them triggers immediate rebuild.
+- Fixed ancestor deduplication (`src`, `src-old`, `src/sub`), `--batch-count -m` per-file capping, single-file `-g` parity between default and `--explain`, rejecting extra positional paths with `-I`, and `install.sh` legacy-binary upgrade notice.
+
+## [0.2.0] - 2026-12-27
+
+### Added
+- **Native Zero-Dependency MCP Server (`sup-mcp` / `sup mcp`):** Stdio JSON-RPC 2.0 server exposing `sup_search`, `sup_search_batch`, `sup_files`, and `sup_index_status` with strict path-traversal sandboxing and zero third-party runtime dependencies.
+- **Unified Ignore Stack:** Zero-subprocess ignore engine shared by `sup`, `sup-mcp`, and index builds: global gitignore (`core.excludesFile` / XDG `git/ignore` inside `.git`), Git `info/exclude` (including worktree/submodule `gitdir:` + `commondir`), and per-directory `.gitignore` -> `.ignore` -> `.rgignore` -> `.supignore`.
+- **Developer & Agent CLI Flags:** Added `-g`/`--glob`, `-w`/`--word-regexp`, `-C`/`-A`/`-B` context lines, `-m`/`--max-count`, `--max-per-file`, `--max-matches`, `--max-line-chars`, `--per-file`, `--json`, and multi-path search.
+- **Distribution & Packaging:** Added portable zero-dep GitHub Release archives (`scripts/install.sh` with SHA-256 verification) and Homebrew formula (`packaging/homebrew/sup.rb`).
+
 ## [0.1.0] - 2026-12-25
 
 ### Added
