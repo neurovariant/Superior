@@ -1,8 +1,8 @@
 class Sup < Formula
   desc "NEON/AVX2, AOT trigram, Metal GPU & layered Git code search suite"
   homepage "https://github.com/neurovariant/Superior"
-  url "https://github.com/neurovariant/Superior/archive/refs/tags/v0.1.1.tar.gz"
-  sha256 "2453d44e8ea95f62bb13a737cf427c2969a1e9c55a89d42fc93d45975eebafaf"
+  url "https://github.com/neurovariant/Superior/archive/refs/tags/v0.2.0.tar.gz"
+  sha256 "REPLACE_WITH_V0_2_0_TARBALL_SHA256"
   license "MIT"
   head "https://github.com/neurovariant/Superior.git", branch: "main"
 
@@ -25,7 +25,7 @@ class Sup < Formula
       "-DSUP_DOCTEST_INCLUDE_DIR=#{Formula["doctest"].opt_include}",
     ]
     system "cmake", "-S", ".", "-B", "build", *args
-    targets = %w[sup sup-aot supd]
+    targets = %w[sup sup-aot sup-mcp supd]
     targets << "sup-metal" if OS.mac?
     system "cmake", "--build", "build", "--target", *targets
     system "cmake", "--install", "build"
@@ -34,6 +34,7 @@ class Sup < Formula
   test do
     assert_match "sup #{version}", shell_output("#{bin}/sup --version")
     assert_match "sup-aot #{version}", shell_output("#{bin}/sup aot --version")
+    assert_match "sup-mcp #{version}", shell_output("#{bin}/sup mcp --version")
     assert_match "supd #{version}", shell_output("#{bin}/sup serve --version")
     if OS.mac? && Hardware::CPU.arm?
       assert_match "sup-metal #{version}", shell_output("#{bin}/sup gpu --version")

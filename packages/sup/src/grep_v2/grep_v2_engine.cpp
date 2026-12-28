@@ -1,4 +1,5 @@
 #include "splm/grep_v2.hpp"
+#include "splm/fast/path_filter.hpp"
 #include "aot_policy.hpp"
 #include "index_v2.hpp"
 #include "scan_schedules.hpp"
@@ -92,6 +93,42 @@ inline bool is_binary_prefix(const uint8_t* buf, size_t len) noexcept {
   return std::memchr(buf, 0, std::min<size_t>(len, 4096)) != nullptr;
 }
 
+inline bool is_word_byte(uint8_t c) noexcept {
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+         (c >= '0' && c <= '9') || c == '_';
+}
+
+inline std::string_view truncate_line_utf8(std::string_view text,
+                                           size_t max_chars,
+                                           std::string& scratch) {
+  if (max_chars == 0 || text.size() <= max_chars) return text;
+  size_t cut = max_chars;
+  size_t back = 0;
+  while (cut > 0 && back < 3 && (static_cast<uint8_t>(text[cut]) & 0xC0u) == 0x80u) {
+    --cut;
+    ++back;
+  }
+  scratch.clear();
+  scratch.reserve(cut + 3);
+  scratch.append(text.data(), cut);
+  scratch.append("...");
+  return scratch;
+}
+
+inline bool matches_any_prefix(std::string_view rel_path,
+                               const std::vector<std::string>& prefixes) noexcept {
+  if (prefixes.empty()) return true;
+  for (const auto& pref : prefixes) {
+    if (pref.empty()) return true;
+    if (rel_path == pref) return true;
+    if (rel_path.size() > pref.size() && rel_path[pref.size()] == '/' &&
+        rel_path.substr(0, pref.size()) == pref) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // Bounded Output Sink & Reusable Thread Pool
 class FdSink {
  public:
@@ -100,8 +137,29 @@ class FdSink {
   void flush_buffer(std::string& buf) {
     if (buf.empty()) return;
     std::lock_guard<std::mutex> lk(mtx_);
-    const char* p = buf.data();
-    size_t rem = buf.size();
+    write_all_locked(buf.data(), buf.size());
+    has_written_ = true;
+    buf.clear();
+    if (buf.capacity() > 256 * 1024) {
+      std::string shrink;
+      shrink.reserve(64 * 1024);
+      buf.swap(shrink);
+    }
+  }
+
+  void flush_hunk_buffer(std::string& buf) {
+    if (buf.empty()) return;
+    std::lock_guard<std::mutex> lk(mtx_);
+    if (has_written_) {
+      write_all_locked("--\n", 3);
+    }
+    write_all_locked(buf.data(), buf.size());
+    has_written_ = true;
+    buf.clear();
+  }
+
+ private:
+  void write_all_locked(const char* p, size_t rem) {
     while (rem > 0) {
       ssize_t n = ::write(fd_, p, rem);
       if (n < 0) {
@@ -112,17 +170,11 @@ class FdSink {
       p += n;
       rem -= static_cast<size_t>(n);
     }
-    buf.clear();
-    if (buf.capacity() > 256 * 1024) {
-      std::string shrink;
-      shrink.reserve(64 * 1024);
-      buf.swap(shrink);
-    }
   }
 
- private:
   int fd_;
   std::mutex mtx_;
+  bool has_written_ = false;
 };
 
 struct LazyPath {
@@ -164,15 +216,38 @@ struct MatchOutput {
   std::vector<GrepMatch>* matches = nullptr;
   std::string* buffer = nullptr;
   FdSink* sink = nullptr;
+  std::atomic<size_t>* global_emitted = nullptr;
+  size_t global_cap = 0;
+  size_t max_line_chars = 0;
+  std::string trunc_scratch;
   static constexpr size_t kFlushThreshold = 64 * 1024;
 
   MatchOutput() = default;
-  MatchOutput(std::vector<GrepMatch>* m, std::string* b = nullptr, FdSink* s = nullptr)
-      : matches(m), buffer(b), sink(s) {}
+  MatchOutput(std::vector<GrepMatch>* m, std::string* b = nullptr, FdSink* s = nullptr,
+              std::atomic<size_t>* ge = nullptr, size_t gcap = 0, size_t max_lc = 0)
+      : matches(m), buffer(b), sink(s), global_emitted(ge), global_cap(gcap), max_line_chars(max_lc) {}
   explicit operator bool() const noexcept { return matches != nullptr || buffer != nullptr; }
+
+  bool global_capped() const noexcept {
+    return global_emitted != nullptr && global_cap > 0 &&
+           global_emitted->load(std::memory_order_relaxed) >= global_cap;
+  }
+
+  bool try_claim_emit() const noexcept {
+    if (!global_emitted || global_cap == 0) return true;
+    size_t cur = global_emitted->load(std::memory_order_relaxed);
+    while (cur < global_cap) {
+      if (global_emitted->compare_exchange_weak(cur, cur + 1, std::memory_order_relaxed)) {
+        return true;
+      }
+    }
+    return false;
+  }
 
   void append(const LazyPath& lpath, uint32_t line, std::string_view text) {
     const std::string_view path = lpath.resolve();
+    const std::string_view emitted_text =
+        (line != 0 && max_line_chars > 0) ? truncate_line_utf8(text, max_line_chars, trunc_scratch) : text;
     if (buffer) {
       buffer->append(path);
       if (line != 0) {
@@ -181,14 +256,14 @@ struct MatchOutput {
         buffer->push_back(':');
         buffer->append(number, static_cast<size_t>(last - number));
         buffer->push_back(':');
-        buffer->append(text);
+        buffer->append(emitted_text);
       }
       buffer->push_back('\n');
       if (sink && buffer->size() >= kFlushThreshold) {
         sink->flush_buffer(*buffer);
       }
     } else if (matches) {
-      matches->push_back({std::string(path), line, std::string(text)});
+      matches->push_back({std::string(path), line, std::string(emitted_text), {}, {}});
     }
   }
 };
@@ -366,9 +441,12 @@ struct PreparedQuery {
                 std::shared_ptr<const splm::fast::detail::Regex> existing_rx = nullptr)
       : raw_pattern(pattern), scan_sched(sched) {
     if (opts.regex) {
+      const std::string rx_pat = opts.word_regexp
+          ? ("(?:^|[^A-Za-z0-9_])(?:" + pattern + ")(?:$|[^A-Za-z0-9_])")
+          : pattern;
       regex = existing_rx
           ? std::move(existing_rx)
-          : std::make_shared<splm::fast::detail::Regex>(pattern, opts.case_insensitive, opts.pcre);
+          : std::make_shared<splm::fast::detail::Regex>(rx_pat, opts.case_insensitive, opts.pcre);
       rx_anchors.reserve(regex->anchors().size());
       for (const auto& s : regex->anchors()) {
         rx_anchors.push_back(detail::PreparedAnchors::make(
@@ -380,16 +458,228 @@ struct PreparedQuery {
     }
   }
 
+  const uint8_t* find_literal_hit(ScanSchedule sched, const uint8_t* cur,
+                                  const uint8_t* data_begin, const uint8_t* end,
+                                  const GrepV2Options& opts) const noexcept {
+    while (cur < end && static_cast<size_t>(end - cur) >= literal_anchors.len) {
+      const uint8_t* hit = detail::find_first_with_anchors(
+          sched, cur, static_cast<size_t>(end - cur), literal_anchors);
+      if (!hit) return nullptr;
+      if (!opts.word_regexp) return hit;
+      const bool left_ok = (hit == data_begin) || !is_word_byte(hit[-1]);
+      const bool right_ok = (hit + literal_anchors.len == end) || !is_word_byte(hit[literal_anchors.len]);
+      if (left_ok && right_ok) return hit;
+      cur = hit + 1;
+    }
+    return nullptr;
+  }
+
+  bool match_line_bytes_const(const uint8_t* start, const uint8_t* stop,
+                              const GrepV2Options& opts,
+                              splm::fast::detail::Regex::Scratch& scratch) const {
+    const size_t len = static_cast<size_t>(stop - start);
+    const ScanSchedule line_sched =
+        (scan_sched == ScanSchedule::ShardedIntraFile) ? ScanSchedule::Neon2Anchor64B : scan_sched;
+    if (!regex) {
+      return find_literal_hit(line_sched, start, start, stop, opts) != nullptr;
+    }
+    const uint8_t* hit = rx_anchors.empty() ? start : stop;
+    for (const auto& a : rx_anchors) {
+      const uint8_t* h = detail::find_first_with_anchors(line_sched, start, len, a);
+      if (h && h < hit) hit = h;
+    }
+    if (!rx_anchors.empty() && hit == stop) return false;
+    return regex->matches(start, stop, hit, scratch);
+  }
+
+  void scan_with_context_const(const uint8_t* data, size_t len, const GrepV2Options& opts,
+                               const LazyPath& lpath, uint32_t base_line,
+                               size_t& matched, MatchOutput& out,
+                               splm::fast::detail::Regex::Scratch& scratch) const {
+    const ScanSchedule sched =
+        (scan_sched == ScanSchedule::ShardedIntraFile) ? ScanSchedule::Neon2Anchor64B : scan_sched;
+    if (!regex) {
+      if (!find_literal_hit(sched, data, data, data + len, opts)) return;
+    } else if (!rx_anchors.empty()) {
+      bool any_anchor = false;
+      for (const auto& a : rx_anchors) {
+        if (detail::find_first_with_anchors(sched, data, len, a)) { any_anchor = true; break; }
+      }
+      if (!any_anchor) return;
+    }
+
+    struct Span { uint32_t s, e; };
+    std::vector<Span> lines;
+    lines.reserve(256);
+    size_t pos = 0;
+    while (pos < len) {
+      const uint8_t* nl = static_cast<const uint8_t*>(std::memchr(data + pos, '\n', len - pos));
+      const size_t e = nl ? static_cast<size_t>(nl - data) : len;
+      lines.push_back({static_cast<uint32_t>(pos), static_cast<uint32_t>(e)});
+      if (!nl) break;
+      pos = e + 1;
+    }
+    if (lines.empty()) return;
+
+    std::vector<size_t> match_idxs;
+    for (size_t i = 0; i < lines.size(); ++i) {
+      if (match_line_bytes_const(data + lines[i].s, data + lines[i].e, opts, scratch)) {
+        match_idxs.push_back(i);
+        ++matched;
+        if (opts.max_count > 0 && matched >= opts.max_count) break;
+      }
+    }
+    if (match_idxs.empty()) return;
+
+    auto line_sv = [&](size_t idx) noexcept -> std::string_view {
+      const uint8_t* ls = data + lines[idx].s;
+      const uint8_t* le = data + lines[idx].e;
+      if (le > ls && le[-1] == '\r') --le;
+      return {reinterpret_cast<const char*>(ls), static_cast<size_t>(le - ls)};
+    };
+
+    const std::string_view path = lpath.resolve();
+    const size_t B = opts.before_context;
+    const size_t A = opts.after_context;
+
+    if (out.matches) {
+      std::string tscratch;
+      size_t emitted_this_file = 0;
+      for (size_t idx : match_idxs) {
+        if (opts.max_emitted_per_file > 0 && emitted_this_file >= opts.max_emitted_per_file) break;
+        if (!out.try_claim_emit()) break;
+        ++emitted_this_file;
+        GrepMatch gm;
+        gm.path.assign(path.data(), path.size());
+        gm.line_no = base_line + static_cast<uint32_t>(idx);
+        gm.line = std::string(truncate_line_utf8(line_sv(idx), out.max_line_chars, tscratch));
+        const size_t b_start = (idx > B) ? (idx - B) : 0;
+        for (size_t k = b_start; k < idx; ++k) {
+          gm.before.emplace_back(truncate_line_utf8(line_sv(k), out.max_line_chars, tscratch));
+        }
+        const size_t a_end = std::min(lines.size(), idx + 1 + A);
+        for (size_t k = idx + 1; k < a_end; ++k) {
+          gm.after.emplace_back(truncate_line_utf8(line_sv(k), out.max_line_chars, tscratch));
+        }
+        out.matches->push_back(std::move(gm));
+      }
+      return;
+    }
+
+    if (out.buffer) {
+      std::vector<size_t> emit_idxs;
+      emit_idxs.reserve(match_idxs.size());
+      for (size_t idx : match_idxs) {
+        if (opts.max_emitted_per_file > 0 && emit_idxs.size() >= opts.max_emitted_per_file) break;
+        if (!out.try_claim_emit()) break;
+        emit_idxs.push_back(idx);
+      }
+      if (emit_idxs.empty()) return;
+
+      struct Hunk { size_t start, end; };
+      std::vector<Hunk> hunks;
+      for (size_t idx : emit_idxs) {
+        const size_t hs = (idx > B) ? (idx - B) : 0;
+        const size_t he = std::min(lines.size() - 1, idx + A);
+        if (!hunks.empty() && hs <= hunks.back().end + 1) {
+          hunks.back().end = std::max(hunks.back().end, he);
+        } else {
+          hunks.push_back({hs, he});
+        }
+      }
+
+      std::string file_buf;
+      file_buf.reserve(4096);
+      std::string tscratch;
+      size_t mi = 0;
+      for (size_t hi = 0; hi < hunks.size(); ++hi) {
+        if (hi > 0) file_buf.append("--\n");
+        for (size_t ln = hunks[hi].start; ln <= hunks[hi].end; ++ln) {
+          while (mi < emit_idxs.size() && emit_idxs[mi] < ln) ++mi;
+          const bool is_m = (mi < emit_idxs.size() && emit_idxs[mi] == ln);
+          const char sep = is_m ? ':' : '-';
+          file_buf.append(path);
+          file_buf.push_back(sep);
+          char num[12];
+          char* last = std::to_chars(num, num + sizeof(num), base_line + static_cast<uint32_t>(ln)).ptr;
+          file_buf.append(num, static_cast<size_t>(last - num));
+          file_buf.push_back(sep);
+          file_buf.append(truncate_line_utf8(line_sv(ln), out.max_line_chars, tscratch));
+          file_buf.push_back('\n');
+        }
+      }
+
+      if (out.sink) {
+        if (!out.buffer->empty()) out.sink->flush_buffer(*out.buffer);
+        out.sink->flush_hunk_buffer(file_buf);
+      } else {
+        if (!out.buffer->empty()) out.buffer->append("--\n");
+        out.buffer->append(file_buf);
+      }
+    }
+  }
+
   void scan_buffer_const(const uint8_t* data, size_t len, const GrepV2Options& opts,
                          const LazyPath& lpath, uint32_t base_line, int intra_threads,
                          size_t& matched, MatchOutput out,
-                         splm::fast::detail::Regex::Scratch& scratch) const {
+                         splm::fast::detail::Regex::Scratch& scratch,
+                         size_t* emitted_this_file_ptr = nullptr) const {
+    size_t local_emitted = 0;
+    size_t& emitted_this_file = emitted_this_file_ptr ? *emitted_this_file_ptr : local_emitted;
+    const bool has_context = (opts.before_context > 0 || opts.after_context > 0) &&
+                             out && !opts.files_only && !opts.count_only;
+    if (has_context) {
+      scan_with_context_const(data, len, opts, lpath, base_line, matched, out, scratch);
+      return;
+    }
+
     if (!regex) {
-      EmitBridge bridge{&lpath, &out};
-      const detail::LineEmitFn fn = out ? emit_line_cb : nullptr;
-      matched += detail::scan_buffer_lines(
-          scan_sched, data, len, literal_anchors,
-          opts.files_only, opts.count_only, base_line, intra_threads, fn, &bridge);
+      if (!opts.word_regexp && opts.max_count == 0 && opts.max_emitted_per_file == 0 &&
+          !out.global_emitted && opts.max_line_chars == 0) {
+        EmitBridge bridge{&lpath, &out};
+        const detail::LineEmitFn fn = out ? emit_line_cb : nullptr;
+        matched += detail::scan_buffer_lines(
+            scan_sched, data, len, literal_anchors,
+            opts.files_only, opts.count_only, base_line, intra_threads, fn, &bridge);
+        return;
+      }
+      if (len < literal_anchors.len) return;
+      const ScanSchedule sched =
+          (scan_sched == ScanSchedule::ShardedIntraFile) ? ScanSchedule::Neon2Anchor64B : scan_sched;
+      const uint8_t* end = data + len;
+      if (opts.files_only) {
+        if (find_literal_hit(sched, data, data, end, opts)) {
+          matched = 1;
+          if (out && out.try_claim_emit()) out.append(lpath, 0, {});
+        }
+        return;
+      }
+      const uint8_t* cur = data;
+      const uint8_t* last_counted = data;
+      uint32_t line_no = base_line;
+      const bool need_emit = (out && !opts.count_only);
+      while (cur < end) {
+        if (opts.max_count > 0 && matched >= opts.max_count) break;
+        if (!opts.collect_file_counts && need_emit && out.global_capped()) break;
+        const uint8_t* hit = find_literal_hit(sched, cur, data, end, opts);
+        if (!hit) break;
+        const uint8_t* nl = static_cast<const uint8_t*>(std::memchr(hit, '\n', static_cast<size_t>(end - hit)));
+        ++matched;
+        const bool can_emit_file = (opts.max_emitted_per_file == 0 || emitted_this_file < opts.max_emitted_per_file);
+        if (need_emit && can_emit_file && out.try_claim_emit()) {
+          ++emitted_this_file;
+          const uint8_t* line_start = hit;
+          while (line_start > data && line_start[-1] != '\n') --line_start;
+          line_no += static_cast<uint32_t>(count_newlines_simd(last_counted, static_cast<size_t>(line_start - last_counted)));
+          last_counted = line_start;
+          const uint8_t* line_end = nl ? nl : end;
+          if (line_end > line_start && line_end[-1] == '\r') --line_end;
+          out.append(lpath, line_no,
+                     {reinterpret_cast<const char*>(line_start), static_cast<size_t>(line_end - line_start)});
+        }
+        if (!nl) break;
+        cur = nl + 1;
+      }
       return;
     }
 
@@ -400,7 +690,10 @@ struct PreparedQuery {
     const uint8_t* counted = data;
     uint32_t line = base_line;
     std::array<const uint8_t*, splm::fast::detail::Regex::max_anchors> hits{};
+    const bool need_emit = (out && !opts.count_only);
     for (auto cur = data; cur < end;) {
+      if (opts.max_count > 0 && matched >= opts.max_count) break;
+      if (!opts.collect_file_counts && need_emit && out.global_capped()) break;
       auto hit = rx_anchors.empty() ? cur : end;
       for (size_t i = 0; i < rx_anchors.size(); ++i) {
         if (!hits[i] || hits[i] < cur) {
@@ -418,13 +711,17 @@ struct PreparedQuery {
       if (regex->matches(start, stop, hit, scratch)) {
         ++matched;
         if (opts.files_only) {
-          if (out) out.append(lpath, 0, {});
+          if (out && out.try_claim_emit()) out.append(lpath, 0, {});
           return;
         }
-        if (out && !opts.count_only) {
+        const bool can_emit_file = (opts.max_emitted_per_file == 0 || emitted_this_file < opts.max_emitted_per_file);
+        if (need_emit && can_emit_file && out.try_claim_emit()) {
+          ++emitted_this_file;
           line += static_cast<uint32_t>(count_newlines_simd(counted, static_cast<size_t>(start - counted)));
           counted = start;
-          out.append(lpath, line, {reinterpret_cast<const char*>(start), static_cast<size_t>(stop - start)});
+          const uint8_t* line_end = stop;
+          if (line_end > start && line_end[-1] == '\r') --line_end;
+          out.append(lpath, line, {reinterpret_cast<const char*>(start), static_cast<size_t>(line_end - start)});
         }
       }
       if (!nl) break;
@@ -434,56 +731,31 @@ struct PreparedQuery {
 
   void scan_buffer(const uint8_t* data, size_t len, const GrepV2Options& opts,
                    const LazyPath& lpath, uint32_t base_line, int intra_threads,
-                   size_t& matched, MatchOutput out) {
-    scan_buffer_const(data, len, opts, lpath, base_line, intra_threads, matched, out, rx_scratch);
+                   size_t& matched, MatchOutput out,
+                   size_t* emitted_this_file_ptr = nullptr) {
+    scan_buffer_const(data, len, opts, lpath, base_line, intra_threads, matched, out,
+                      rx_scratch, emitted_this_file_ptr);
   }
 
   void scan_single_line_const(const uint8_t* start, const uint8_t* stop,
                               const GrepV2Options& opts, const LazyPath& lpath,
-                              uint32_t line_no, size_t& matched, MatchOutput out,
+                              uint32_t line_no, size_t& matched, size_t& emitted_this_file,
+                              MatchOutput out,
                               splm::fast::detail::Regex::Scratch& scratch) const {
-    const size_t len = static_cast<size_t>(stop - start);
-    const ScanSchedule line_sched =
-        (scan_sched == ScanSchedule::ShardedIntraFile) ? ScanSchedule::Neon2Anchor64B : scan_sched;
-    if (!regex) {
-      if (len < literal_anchors.len) return;
-      const uint8_t* hit = detail::find_first_with_anchors(line_sched, start, len, literal_anchors);
-      if (!hit) return;
-      ++matched;
-      if (opts.files_only) {
-        if (out) out.append(lpath, 0, {});
-        return;
-      }
-      if (out && !opts.count_only) {
-        const uint8_t* line_end = stop;
-        if (line_end > start && line_end[-1] == '\r') --line_end;
-        out.append(lpath, line_no, {reinterpret_cast<const char*>(start), static_cast<size_t>(line_end - start)});
-      }
+    if (opts.max_count > 0 && matched >= opts.max_count) return;
+    if (!match_line_bytes_const(start, stop, opts, scratch)) return;
+    ++matched;
+    if (opts.files_only) {
+      if (out && out.try_claim_emit()) out.append(lpath, 0, {});
       return;
     }
-
-    const uint8_t* hit = rx_anchors.empty() ? start : stop;
-    for (const auto& a : rx_anchors) {
-      const uint8_t* h = detail::find_first_with_anchors(line_sched, start, len, a);
-      if (h && h < hit) hit = h;
+    const bool can_emit_file = (opts.max_emitted_per_file == 0 || emitted_this_file < opts.max_emitted_per_file);
+    if (out && !opts.count_only && can_emit_file && out.try_claim_emit()) {
+      ++emitted_this_file;
+      const uint8_t* line_end = stop;
+      if (line_end > start && line_end[-1] == '\r') --line_end;
+      out.append(lpath, line_no, {reinterpret_cast<const char*>(start), static_cast<size_t>(line_end - start)});
     }
-    if (!rx_anchors.empty() && hit == stop) return;
-    if (regex->matches(start, stop, hit, scratch)) {
-      ++matched;
-      if (opts.files_only) {
-        if (out) out.append(lpath, 0, {});
-        return;
-      }
-      if (out && !opts.count_only) {
-        out.append(lpath, line_no, {reinterpret_cast<const char*>(start), len});
-      }
-    }
-  }
-
-  void scan_single_line(const uint8_t* start, const uint8_t* stop,
-                        const GrepV2Options& opts, const LazyPath& lpath,
-                        uint32_t line_no, size_t& matched, MatchOutput out) {
-    scan_single_line_const(start, stop, opts, lpath, line_no, matched, out, rx_scratch);
   }
 };
 
@@ -1026,7 +1298,10 @@ FileScanResult scan_fd_v2(int fd, PreparedQuery& query, const GrepV2Options& opt
   if (rbuf.size() != kChunkSize) rbuf.resize(kChunkSize);
 
   // ShardedIntraFile fast path for large files (>= 512 KiB): parallel pread() for literal, -E, AND -P!
-  if (query.scan_sched == ScanSchedule::ShardedIntraFile && sharded_threads > 1) {
+  const bool simple_opts = (!opts.word_regexp && opts.before_context == 0 && opts.after_context == 0 &&
+                            opts.max_count == 0 && opts.max_emitted_per_file == 0 &&
+                            opts.max_matches == 0 && opts.max_line_chars == 0);
+  if (simple_opts && query.scan_sched == ScanSchedule::ShardedIntraFile && sharded_threads > 1) {
     size_t fsz = 0;
     if (known_size >= 512 * 1024) {
       fsz = static_cast<size_t>(known_size);
@@ -1076,7 +1351,44 @@ FileScanResult scan_fd_v2(int fd, PreparedQuery& query, const GrepV2Options& opt
     return res;
   }
 
+  const bool need_context = (opts.before_context > 0 || opts.after_context > 0) &&
+                            out && !opts.files_only && !opts.count_only;
+  if (need_context) {
+    constexpr size_t kMaxContextFile = 64ULL * 1024ULL * 1024ULL;
+    std::vector<uint8_t> full(rbuf.data(), rbuf.data() + have);
+    while (full.size() < kMaxContextFile) {
+      const size_t old_sz = full.size();
+      const size_t step = std::min<size_t>(kChunkSize, kMaxContextFile - old_sz);
+      full.resize(old_sz + step);
+      ssize_t r = 0;
+      do {
+        r = ::read(fd, full.data() + old_sz, step);
+      } while (r < 0 && errno == EINTR);
+      if (r <= 0) {
+        full.resize(old_sz);
+        break;
+      }
+      full.resize(old_sz + static_cast<size_t>(r));
+      res.bytes += static_cast<size_t>(r);
+    }
+    if (full.size() >= kMaxContextFile) {
+      uint8_t probe = 0;
+      ssize_t pr = 0;
+      do {
+        pr = ::read(fd, &probe, 1);
+      } while (pr < 0 && errno == EINTR);
+      if (pr > 0) {
+        const std::string_view p = lpath.resolve();
+        std::fprintf(stderr, "sup: %.*s: truncated context scan at 64 MiB\n",
+                     static_cast<int>(p.size()), p.data());
+      }
+    }
+    query.scan_buffer(full.data(), full.size(), opts, lpath, 1, 1, res.matched_lines, out);
+    return res;
+  }
+
   uint32_t base_line = 1;
+  size_t emitted_this_file = 0;
   const bool need_line_no = (out && !opts.files_only && !opts.count_only);
 
   auto fill_until_full_or_eof = [&](size_t offset, bool& eof_out) -> size_t {
@@ -1108,8 +1420,11 @@ FileScanResult scan_fd_v2(int fd, PreparedQuery& query, const GrepV2Options& opt
       }
     }
     if (complete_len > 0) {
-      query.scan_buffer(rbuf.data(), complete_len, opts, lpath, base_line, 1, res.matched_lines, out);
+      query.scan_buffer(rbuf.data(), complete_len, opts, lpath, base_line, 1,
+                        res.matched_lines, out, &emitted_this_file);
       if (opts.files_only && res.matched_lines > 0) return res;
+      if (opts.max_count > 0 && res.matched_lines >= opts.max_count) return res;
+      if (!opts.collect_file_counts && out && out.global_capped()) return res;
       if (need_line_no) {
         base_line += static_cast<uint32_t>(count_newlines_simd(rbuf.data(), complete_len));
       }
@@ -1118,7 +1433,10 @@ FileScanResult scan_fd_v2(int fd, PreparedQuery& query, const GrepV2Options& opt
       bool eof = false;
       have = fill_until_full_or_eof(carry, eof);
       if (eof) {
-        if (have > 0) query.scan_buffer(rbuf.data(), have, opts, lpath, base_line, 1, res.matched_lines, out);
+        if (have > 0) {
+          query.scan_buffer(rbuf.data(), have, opts, lpath, base_line, 1,
+                            res.matched_lines, out, &emitted_this_file);
+        }
         break;
       }
     } else {
@@ -1145,23 +1463,31 @@ FileScanResult scan_fd_v2(int fd, PreparedQuery& query, const GrepV2Options& opt
         }
       }
       if (nl_pos == std::string::npos) {
-        query.scan_buffer(long_line.data(), long_line.size(), opts, lpath, base_line, 1, res.matched_lines, out);
+        query.scan_buffer(long_line.data(), long_line.size(), opts, lpath, base_line, 1,
+                          res.matched_lines, out, &emitted_this_file);
         break;
       }
       const size_t line_end_incl = nl_pos + 1;
-      query.scan_buffer(long_line.data(), line_end_incl, opts, lpath, base_line, 1, res.matched_lines, out);
+      query.scan_buffer(long_line.data(), line_end_incl, opts, lpath, base_line, 1,
+                        res.matched_lines, out, &emitted_this_file);
       if (opts.files_only && res.matched_lines > 0) return res;
       if (need_line_no) ++base_line;
       const size_t tail = long_line.size() - line_end_incl;
       if (tail > 0) std::memcpy(rbuf.data(), long_line.data() + line_end_incl, tail);
       std::vector<uint8_t>().swap(long_line);
       if (eof) {
-        if (tail > 0) query.scan_buffer(rbuf.data(), tail, opts, lpath, base_line, 1, res.matched_lines, out);
+        if (tail > 0) {
+          query.scan_buffer(rbuf.data(), tail, opts, lpath, base_line, 1,
+                            res.matched_lines, out, &emitted_this_file);
+        }
         break;
       }
       have = fill_until_full_or_eof(tail, eof);
       if (eof) {
-        if (have > 0) query.scan_buffer(rbuf.data(), have, opts, lpath, base_line, 1, res.matched_lines, out);
+        if (have > 0) {
+          query.scan_buffer(rbuf.data(), have, opts, lpath, base_line, 1,
+                            res.matched_lines, out, &emitted_this_file);
+        }
         break;
       }
     }
@@ -1184,7 +1510,11 @@ GrepV2Stats run_streaming_impl(const std::string& root_dir,
 
   std::shared_ptr<const splm::fast::detail::Regex> rx;
   if (opts.regex) {
-    rx = std::make_shared<splm::fast::detail::Regex>(pattern, opts.case_insensitive, opts.pcre);
+    const std::string rx_pat = opts.word_regexp
+        ? (opts.pcre ? ("\\b(?:" + pattern + ")\\b")
+                     : ("(?:^|[^A-Za-z0-9_])(?:" + pattern + ")(?:$|[^A-Za-z0-9_])"))
+        : pattern;
+    rx = std::make_shared<splm::fast::detail::Regex>(rx_pat, opts.case_insensitive, opts.pcre);
   }
 
   bool is_reg_file = false;
@@ -1198,8 +1528,21 @@ GrepV2Stats run_streaming_impl(const std::string& root_dir,
   const int planned_threads = (opts.threads > 0) ? opts.threads : thread_schedule_count(plan.threads);
   PreparedQuery query(pattern, opts, plan.scan, rx);
   const bool want_output = (!opts.count_only && (matches_out != nullptr || fd_sink != nullptr));
+  std::atomic<size_t> global_emitted{0};
+  std::atomic<size_t>* global_emitted_ptr = (opts.max_matches > 0) ? &global_emitted : nullptr;
 
   if (is_reg_file) {
+    splm::fast::GlobFilter single_glob(opts.globs);
+    if (!single_glob.empty()) {
+      const std::string_view rel = opts.strip_root.empty()
+          ? std::string_view(root_dir)
+          : splm::fast::GlobFilter::strip_root(root_dir, opts.strip_root);
+      if (!single_glob.match_file(rel, splm::fast::GlobFilter::basename_of(rel))) {
+        total.search_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_search).count();
+        total.elapsed_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_start).count();
+        return total;
+      }
+    }
     int fd = ::open(root_dir.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd >= 0) {
       std::vector<uint8_t> buf;
@@ -1207,7 +1550,8 @@ GrepV2Stats run_streaming_impl(const std::string& root_dir,
       if (fd_sink && want_output) out_buf.reserve(MatchOutput::kFlushThreshold);
       MatchOutput out(want_output ? matches_out : nullptr,
                       (want_output && fd_sink) ? &out_buf : nullptr,
-                      want_output ? fd_sink : nullptr);
+                      want_output ? fd_sink : nullptr,
+                      global_emitted_ptr, opts.max_matches, opts.max_line_chars);
       auto r = scan_fd_v2(fd, query, opts, buf, LazyPath::from_view(root_dir), out, planned_threads);
       ::close(fd);
       if (fd_sink && !out_buf.empty()) fd_sink->flush_buffer(out_buf);
@@ -1215,6 +1559,9 @@ GrepV2Stats run_streaming_impl(const std::string& root_dir,
       total.bytes_scanned = r.bytes;
       total.lines_matched = r.matched_lines;
       total.files_matched = (r.matched_lines > 0) ? 1 : 0;
+      if (opts.collect_file_counts && r.matched_lines > 0) {
+        total.file_counts.emplace_back(root_dir, r.matched_lines);
+      }
     }
     if (rx && rx->exceeded_limit()) {
       throw std::runtime_error("Regex match limit exceeded");
@@ -1226,6 +1573,15 @@ GrepV2Stats run_streaming_impl(const std::string& root_dir,
 
   // Work-stealing parallel directory walker with bounded FD-cached openat() + publish-before-scan.
   // Keeps APFS purely in directory B-tree leaves (no ATTR_FILE_DATALENGTH) and saturates cores on us 1.
+  const bool skip_hidden = opts.skip_hidden && !opts.no_ignore;
+  const bool use_gitignore = !opts.no_ignore;
+  splm::fast::GlobFilter glob_filter(opts.globs);
+  std::string root_canon;
+  std::shared_ptr<const splm::fast::GitignoreNode> root_gi;
+  if (use_gitignore) {
+    root_gi = splm::fast::load_root_gitignore(root_dir, &root_canon);
+  }
+
   const int n_threads = std::max(1, planned_threads);
   struct alignas(64) WorkerOut {
     size_t files_scanned = 0;
@@ -1233,6 +1589,7 @@ GrepV2Stats run_streaming_impl(const std::string& root_dir,
     size_t lines_matched = 0;
     size_t bytes_scanned = 0;
     std::vector<GrepMatch> matches;
+    std::vector<std::pair<std::string, size_t>> file_counts;
     std::exception_ptr error;
   };
   std::vector<WorkerOut> wouts(static_cast<size_t>(n_threads));
@@ -1240,14 +1597,43 @@ GrepV2Stats run_streaming_impl(const std::string& root_dir,
   struct DirTask {
     int fd = -1;
     std::string path;
+    std::string canon;
+    std::string rel_prefix;
+    std::shared_ptr<const splm::fast::GitignoreNode> gi;
+    bool is_root = false;
   };
   constexpr int kMaxQueuedDirFds = 128;
   std::atomic<int> open_q_fds{0};
 
+  auto join_canon = [](const std::string& base, const char* nm, size_t nlen) {
+    std::string out;
+    out.reserve(base.size() + 1 + nlen);
+    out.append(base);
+    if (!out.empty() && out.back() != '/') out.push_back('/');
+    out.append(nm, nlen);
+    return out;
+  };
+  auto join_rel = [](const std::string& rel_prefix, const char* nm, size_t nlen) {
+    std::string out;
+    out.reserve(rel_prefix.size() + nlen);
+    out.append(rel_prefix);
+    out.append(nm, nlen);
+    return out;
+  };
+
+  std::string init_rel;
+  if (!opts.strip_root.empty()) {
+    std::string_view stripped = splm::fast::GlobFilter::strip_root(root_dir, opts.strip_root);
+    if (!stripped.empty() && stripped != root_dir) {
+      init_rel.assign(stripped);
+      if (init_rel.back() != '/') init_rel.push_back('/');
+    }
+  }
+
   std::mutex q_mtx;
   std::condition_variable q_cv;
   std::deque<DirTask> dir_queue;
-  dir_queue.push_back({-1, root_dir});
+  dir_queue.push_back({-1, root_dir, root_canon, std::move(init_rel), root_gi, true});
   int active_workers = 0;
   std::atomic<int> idle_workers{n_threads};
   bool done = false;
@@ -1261,7 +1647,8 @@ GrepV2Stats run_streaming_impl(const std::string& root_dir,
       MatchOutput out(
           (want_output && matches_out) ? &wo.matches : nullptr,
           (want_output && fd_sink) ? &out_buf : nullptr,
-          (want_output && fd_sink) ? fd_sink : nullptr);
+          (want_output && fd_sink) ? fd_sink : nullptr,
+          global_emitted_ptr, opts.max_matches, opts.max_line_chars);
       auto local = query;
       std::string path_scratch;
       std::vector<DirTask> local_stack;
@@ -1308,15 +1695,24 @@ GrepV2Stats run_streaming_impl(const std::string& root_dir,
           idle_workers.fetch_sub(1, std::memory_order_relaxed);
         }
 
+        const bool stop_early = (!opts.collect_file_counts && want_output && out.global_capped());
         int dfd = task.fd;
         if (dfd >= 0) {
           open_q_fds.fetch_sub(1, std::memory_order_relaxed);
-        } else {
-          dfd = ::open(task.path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+          if (stop_early) {
+            ::close(dfd);
+            dfd = -1;
+          }
+        } else if (!stop_early) {
+          dfd = ::open(task.path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | (task.is_root ? 0 : O_NOFOLLOW));
         }
 
         if (dfd >= 0) {
           const std::string& cur_dir = task.path;
+          std::shared_ptr<const splm::fast::GitignoreNode> cur_gi = task.gi;
+          if (use_gitignore && !task.is_root) {
+            cur_gi = splm::fast::load_child_gitignore(cur_gi, dfd, task.canon);
+          }
           cur_subdirs.clear();
           cur_files.clear();
           name_pool.clear();
@@ -1350,11 +1746,19 @@ GrepV2Stats run_streaming_impl(const std::string& root_dir,
               p += rec_len;
               if (!name || name_len == 0) continue;
               if (name[0] == '.') {
-                if (opts.skip_hidden) continue;
+                if (skip_hidden) continue;
                 if (name_len == 1 || (name_len == 2 && name[1] == '.')) continue;
                 if (name_len == 4 && std::memcmp(name, ".git", 4) == 0) continue;
               }
+              const std::string_view name_sv(name, name_len);
               if (otype == VDIR) {
+                if (cur_gi && cur_gi->is_ignored(task.canon, name_sv, true)) continue;
+                std::string child_rel;
+                if (!glob_filter.empty()) {
+                  child_rel = join_rel(task.rel_prefix, name, name_len);
+                  if (glob_filter.should_skip_dir(child_rel, name_sv)) continue;
+                  child_rel.push_back('/');
+                }
                 std::string sub;
                 sub.reserve(cur_dir.size() + 1 + name_len);
                 sub.append(cur_dir);
@@ -1362,11 +1766,18 @@ GrepV2Stats run_streaming_impl(const std::string& root_dir,
                 sub.append(name, name_len);
                 int sfd = -1;
                 if (open_q_fds.load(std::memory_order_relaxed) < kMaxQueuedDirFds) {
-                  sfd = ::openat(dfd, name, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+                  sfd = ::openat(dfd, name, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
                   if (sfd >= 0) open_q_fds.fetch_add(1, std::memory_order_relaxed);
                 }
-                cur_subdirs.push_back({sfd, std::move(sub)});
+                std::string child_canon = use_gitignore ? join_canon(task.canon, name, name_len) : std::string{};
+                cur_subdirs.push_back({sfd, std::move(sub), std::move(child_canon),
+                                       std::move(child_rel), cur_gi, false});
               } else if (otype == VREG) {
+                if (cur_gi && cur_gi->is_ignored(task.canon, name_sv, false)) continue;
+                if (!glob_filter.empty()) {
+                  std::string entry_rel = join_rel(task.rel_prefix, name, name_len);
+                  if (!glob_filter.match_file(entry_rel, name_sv)) continue;
+                }
                 const uint32_t off = static_cast<uint32_t>(name_pool.size());
                 name_pool.insert(name_pool.end(), name, name + name_len);
                 name_pool.push_back('\0');
@@ -1389,6 +1800,7 @@ GrepV2Stats run_streaming_impl(const std::string& root_dir,
           }
 
           for (const auto& fe : cur_files) {
+            if (!opts.collect_file_counts && want_output && out.global_capped()) break;
             const char* nm = name_pool.data() + fe.off;
             int fd = ::openat(dfd, nm, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
             if (fd >= 0) {
@@ -1399,7 +1811,12 @@ GrepV2Stats run_streaming_impl(const std::string& root_dir,
               ++wo.files_scanned;
               wo.bytes_scanned += r.bytes;
               wo.lines_matched += r.matched_lines;
-              if (r.matched_lines > 0) ++wo.files_matched;
+              if (r.matched_lines > 0) {
+                ++wo.files_matched;
+                if (opts.collect_file_counts) {
+                  wo.file_counts.emplace_back(std::string(lp.resolve()), r.matched_lines);
+                }
+              }
             }
           }
           ::close(dfd);
@@ -1409,10 +1826,11 @@ GrepV2Stats run_streaming_impl(const std::string& root_dir,
             ::close(dfd);
           } else {
             while (const dirent* ent = ::readdir(d)) {
+              if (!opts.collect_file_counts && want_output && out.global_capped()) break;
               const char* name = ent->d_name;
               const size_t name_len = std::strlen(name);
               if (name[0] == '.') {
-                if (opts.skip_hidden) continue;
+                if (skip_hidden) continue;
                 if (name_len == 1 || (name_len == 2 && name[1] == '.')) continue;
                 if (name_len == 4 && std::memcmp(name, ".git", 4) == 0) continue;
               }
@@ -1424,12 +1842,27 @@ GrepV2Stats run_streaming_impl(const std::string& root_dir,
                 is_dir = S_ISDIR(st.st_mode);
                 is_reg = S_ISREG(st.st_mode);
               }
+              const std::string_view name_sv(name, name_len);
               if (is_dir) {
+                if (cur_gi && cur_gi->is_ignored(task.canon, name_sv, true)) continue;
+                std::string child_rel;
+                if (!glob_filter.empty()) {
+                  child_rel = join_rel(task.rel_prefix, name, name_len);
+                  if (glob_filter.should_skip_dir(child_rel, name_sv)) continue;
+                  child_rel.push_back('/');
+                }
                 std::string sub = cur_dir;
                 if (!sub.empty() && sub.back() != '/') sub.push_back('/');
                 sub.append(name, name_len);
-                local_stack.push_back({-1, std::move(sub)});
+                std::string child_canon = use_gitignore ? join_canon(task.canon, name, name_len) : std::string{};
+                local_stack.push_back({-1, std::move(sub), std::move(child_canon),
+                                       std::move(child_rel), cur_gi, false});
               } else if (is_reg) {
+                if (cur_gi && cur_gi->is_ignored(task.canon, name_sv, false)) continue;
+                if (!glob_filter.empty()) {
+                  std::string entry_rel = join_rel(task.rel_prefix, name, name_len);
+                  if (!glob_filter.match_file(entry_rel, name_sv)) continue;
+                }
                 int fd = ::openat(dfd, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
                 if (fd >= 0) {
                   path_scratch.clear();
@@ -1439,7 +1872,12 @@ GrepV2Stats run_streaming_impl(const std::string& root_dir,
                   ++wo.files_scanned;
                   wo.bytes_scanned += r.bytes;
                   wo.lines_matched += r.matched_lines;
-                  if (r.matched_lines > 0) ++wo.files_matched;
+                  if (r.matched_lines > 0) {
+                    ++wo.files_matched;
+                    if (opts.collect_file_counts) {
+                      wo.file_counts.emplace_back(std::string(lp.resolve()), r.matched_lines);
+                    }
+                  }
                 }
               }
             }
@@ -1496,6 +1934,11 @@ GrepV2Stats run_streaming_impl(const std::string& root_dir,
                           std::make_move_iterator(wo.matches.begin()),
                           std::make_move_iterator(wo.matches.end()));
     }
+    if (opts.collect_file_counts && !wo.file_counts.empty()) {
+      total.file_counts.insert(total.file_counts.end(),
+                               std::make_move_iterator(wo.file_counts.begin()),
+                               std::make_move_iterator(wo.file_counts.end()));
+    }
   }
 
   if (rx && rx->exceeded_limit()) {
@@ -1527,7 +1970,11 @@ GrepV2Stats run_indexed_impl(const detail::IndexV2Reader& reader,
   // Prepare regex once if needed so both telemetry probe & execution share it.
   std::shared_ptr<const splm::fast::detail::Regex> rx;
   if (opts.regex) {
-    rx = std::make_shared<splm::fast::detail::Regex>(pattern, opts.case_insensitive, opts.pcre);
+    const std::string rx_pat = opts.word_regexp
+        ? (opts.pcre ? ("\\b(?:" + pattern + ")\\b")
+                     : ("(?:^|[^A-Za-z0-9_])(?:" + pattern + ")(?:$|[^A-Za-z0-9_])"))
+        : pattern;
+    rx = std::make_shared<splm::fast::detail::Regex>(rx_pat, opts.case_insensitive, opts.pcre);
   }
 
   // Single-pass dictionary probe (caches dict & line-accel indices to avoid 3x redundant lookups).
@@ -1560,9 +2007,30 @@ GrepV2Stats run_indexed_impl(const detail::IndexV2Reader& reader,
     reader.literal_candidates_probed(probed, pattern, intersection, candidates);
   }
 
+  // Apply optional path_prefixes and -g/--glob filters on candidate doc paths before scanning
+  const bool has_path_filter = !opts.path_prefixes.empty();
+  splm::fast::GlobFilter glob_filter(opts.globs);
+  if ((has_path_filter || !glob_filter.empty()) && !candidates.empty()) {
+    size_t write = 0;
+    for (uint32_t doc : candidates) {
+      const std::string_view pv = reader.path(doc);
+      const std::string_view rel = opts.strip_root.empty()
+          ? pv
+          : splm::fast::GlobFilter::strip_root(pv, opts.strip_root);
+      if (has_path_filter && !matches_any_prefix(rel, opts.path_prefixes)) continue;
+      if (!glob_filter.empty() &&
+          !glob_filter.match_file(rel, splm::fast::GlobFilter::basename_of(rel))) {
+        continue;
+      }
+      candidates[write++] = doc;
+    }
+    candidates.resize(write);
+  }
+
   const bool is_snapshot = reader.snapshot();
+  const bool has_context = (opts.before_context > 0 || opts.after_context > 0);
   const bool use_line_accel = (plan.index == IndexSchedule::LineAccelJump) &&
-                              is_snapshot && reader.has_line_accel();
+                              is_snapshot && reader.has_line_accel() && !has_context;
   detail::LineAccelPlan local_line_plan;
   detail::LineAccelPlan& line_plan = pool ? pool->line_plan_buf : local_line_plan;
   if (use_line_accel) {
@@ -1597,12 +2065,15 @@ GrepV2Stats run_indexed_impl(const detail::IndexV2Reader& reader,
           : 1;
 
   std::atomic<size_t> cursor{0};
+  std::atomic<size_t> global_emitted{0};
+  std::atomic<size_t>* global_emitted_ptr = (opts.max_matches > 0) ? &global_emitted : nullptr;
   struct alignas(64) Output {
     size_t files_scanned = 0;
     size_t files_matched = 0;
     size_t lines_matched = 0;
     size_t bytes_scanned = 0;
     std::vector<GrepMatch> matches;
+    std::vector<std::pair<std::string, size_t>> file_counts;
     std::exception_ptr error;
   };
   std::array<Output, 16> stack_outputs;
@@ -1629,9 +2100,11 @@ GrepV2Stats run_indexed_impl(const detail::IndexV2Reader& reader,
       MatchOutput out(
           (want_output && matches_out) ? &out_slot.matches : nullptr,
           (want_output && buffers) ? &(*buffers)[tid] : ((want_output && fd_sink) ? &stream_buf : nullptr),
-          (want_output && fd_sink) ? fd_sink : nullptr);
+          (want_output && fd_sink) ? fd_sink : nullptr,
+          global_emitted_ptr, opts.max_matches, opts.max_line_chars);
 
       for (;;) {
+        if (!opts.collect_file_counts && want_output && out.global_capped()) break;
         const size_t start_i = (workers == 1)
             ? (cursor.exchange(candidates.size(), std::memory_order_relaxed))
             : cursor.fetch_add(chunk_sz, std::memory_order_relaxed);
@@ -1639,8 +2112,10 @@ GrepV2Stats run_indexed_impl(const detail::IndexV2Reader& reader,
         const size_t end_i = (workers == 1) ? candidates.size() : std::min(candidates.size(), start_i + chunk_sz);
 
         for (size_t i = start_i; i < end_i; ++i) {
+          if (!opts.collect_file_counts && want_output && out.global_capped()) break;
           const uint32_t doc = candidates[i];
-          const std::string_view pv = (is_snapshot && !want_output) ? std::string_view{} : reader.path(doc);
+          const std::string_view pv = (is_snapshot && !want_output && !opts.collect_file_counts)
+              ? std::string_view{} : reader.path(doc);
           const LazyPath lpath = LazyPath::from_view(pv);
           FileScanResult r;
 
@@ -1649,6 +2124,7 @@ GrepV2Stats run_indexed_impl(const detail::IndexV2Reader& reader,
                 reader.collect_candidate_lines(line_plan, doc, sc.cand_lines, &sc.cand_lines_scratch)) {
               if (!sc.cand_lines.empty()) {
                 const auto doc_bytes = reader.text(doc, sc.decode_scratch);
+                size_t emitted_this_file = 0;
                 for (uint32_t line_no : sc.cand_lines) {
                   const auto span = reader.line_bounds(doc, line_no);
                   if (span.start > span.end || span.end > doc_bytes.size) {
@@ -1656,8 +2132,11 @@ GrepV2Stats run_indexed_impl(const detail::IndexV2Reader& reader,
                   }
                   r.bytes += (span.end - span.start);
                   query.scan_single_line_const(doc_bytes.data + span.start, doc_bytes.data + span.end,
-                                               opts, lpath, line_no, r.matched_lines, out, sc.rx_scratch);
+                                               opts, lpath, line_no, r.matched_lines, emitted_this_file,
+                                               out, sc.rx_scratch);
                   if (opts.files_only && r.matched_lines > 0) break;
+                  if (opts.max_count > 0 && r.matched_lines >= opts.max_count) break;
+                  if (!opts.collect_file_counts && want_output && out.global_capped()) break;
                 }
               }
             } else {
@@ -1675,7 +2154,7 @@ GrepV2Stats run_indexed_impl(const detail::IndexV2Reader& reader,
               sc.path_cstr_buf.assign(pv.data(), pv.size());
               cpath = sc.path_cstr_buf.c_str();
             }
-            int fd = ::open(cpath, O_RDONLY | O_CLOEXEC);
+            int fd = ::open(cpath, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
             if (fd < 0) continue;
             PreparedQuery local_q = query;
             r = scan_fd_v2(fd, local_q, opts, sc.rbuf, lpath, out, intra_threads);
@@ -1686,6 +2165,9 @@ GrepV2Stats run_indexed_impl(const detail::IndexV2Reader& reader,
           out_slot.bytes_scanned += r.bytes;
           out_slot.files_matched += (r.matched_lines != 0);
           out_slot.lines_matched += r.matched_lines;
+          if (opts.collect_file_counts && r.matched_lines > 0) {
+            out_slot.file_counts.emplace_back(std::string(pv), r.matched_lines);
+          }
         }
       }
       if (fd_sink && !stream_buf.empty()) fd_sink->flush_buffer(stream_buf);
@@ -1724,6 +2206,11 @@ GrepV2Stats run_indexed_impl(const detail::IndexV2Reader& reader,
       matches_out->insert(matches_out->end(),
                           std::make_move_iterator(out_slot.matches.begin()),
                           std::make_move_iterator(out_slot.matches.end()));
+    }
+    if (opts.collect_file_counts && !out_slot.file_counts.empty()) {
+      total.file_counts.insert(total.file_counts.end(),
+                               std::make_move_iterator(out_slot.file_counts.begin()),
+                               std::make_move_iterator(out_slot.file_counts.end()));
     }
   }
   if (rx && rx->exceeded_limit()) {
@@ -1884,15 +2371,36 @@ GrepV2Stats grep_v2_indexed_to_fd(const std::string& index_path,
 
 size_t list_files_v2_streaming(const std::string& root_dir,
                                const GrepV2Options& opts,
-                               int out_fd) {
+                               int out_fd,
+                               std::vector<std::string>* paths_out) {
   struct stat st{};
   if (::stat(root_dir.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
+    splm::fast::GlobFilter single_glob(opts.globs);
+    if (!single_glob.empty()) {
+      const std::string_view rel = opts.strip_root.empty()
+          ? std::string_view(root_dir)
+          : splm::fast::GlobFilter::strip_root(root_dir, opts.strip_root);
+      if (!single_glob.match_file(rel, splm::fast::GlobFilter::basename_of(rel))) {
+        return 0;
+      }
+    }
     if (out_fd >= 0) {
       FdSink sink(out_fd);
       std::string buf = root_dir + "\n";
       sink.flush_buffer(buf);
+    } else if (paths_out) {
+      paths_out->push_back(root_dir);
     }
     return 1;
+  }
+
+  const bool skip_hidden = opts.skip_hidden && !opts.no_ignore;
+  const bool use_gitignore = !opts.no_ignore;
+  splm::fast::GlobFilter glob_filter(opts.globs);
+  std::string root_canon;
+  std::shared_ptr<const splm::fast::GitignoreNode> root_gi;
+  if (use_gitignore) {
+    root_gi = splm::fast::load_root_gitignore(root_dir, &root_canon);
   }
 
   const int n_threads = std::max(1, opts.threads > 0 ? opts.threads : 8);
@@ -1900,19 +2408,49 @@ size_t list_files_v2_streaming(const std::string& root_dir,
   if (out_fd >= 0) sink = std::make_unique<FdSink>(out_fd);
 
   std::vector<size_t> counts(static_cast<size_t>(n_threads), 0);
+  std::vector<std::vector<std::string>> wpaths(static_cast<size_t>(n_threads));
   std::vector<std::exception_ptr> errors(static_cast<size_t>(n_threads));
 
   struct FileDirTask {
     int fd = -1;
     std::string path;
+    std::string canon;
+    std::string rel_prefix;
+    std::shared_ptr<const splm::fast::GitignoreNode> gi;
+    bool is_root = false;
   };
   constexpr int kMaxQueuedDirFds = 128;
   std::atomic<int> open_q_fds{0};
 
+  auto join_canon = [](const std::string& base, const char* nm, size_t nlen) {
+    std::string out;
+    out.reserve(base.size() + 1 + nlen);
+    out.append(base);
+    if (!out.empty() && out.back() != '/') out.push_back('/');
+    out.append(nm, nlen);
+    return out;
+  };
+  auto join_rel = [](const std::string& rel_prefix, const char* nm, size_t nlen) {
+    std::string out;
+    out.reserve(rel_prefix.size() + nlen);
+    out.append(rel_prefix);
+    out.append(nm, nlen);
+    return out;
+  };
+
+  std::string init_rel;
+  if (!opts.strip_root.empty()) {
+    std::string_view stripped = splm::fast::GlobFilter::strip_root(root_dir, opts.strip_root);
+    if (!stripped.empty() && stripped != root_dir) {
+      init_rel.assign(stripped);
+      if (init_rel.back() != '/') init_rel.push_back('/');
+    }
+  }
+
   std::mutex q_mtx;
   std::condition_variable q_cv;
   std::deque<FileDirTask> dir_queue;
-  dir_queue.push_back({-1, root_dir});
+  dir_queue.push_back({-1, root_dir, root_canon, std::move(init_rel), root_gi, true});
   int active_workers = 0;
   std::atomic<int> idle_workers{n_threads};
   bool done = false;
@@ -1921,6 +2459,7 @@ size_t list_files_v2_streaming(const std::string& root_dir,
     try {
       std::string out_buf;
       if (sink) out_buf.reserve(64 * 1024);
+      auto& my_paths = wpaths[static_cast<size_t>(tid)];
       std::vector<FileDirTask> local_stack;
       local_stack.reserve(64);
       bool is_active = false;
@@ -1963,11 +2502,15 @@ size_t list_files_v2_streaming(const std::string& root_dir,
         if (dfd >= 0) {
           open_q_fds.fetch_sub(1, std::memory_order_relaxed);
         } else {
-          dfd = ::open(task.path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+          dfd = ::open(task.path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | (task.is_root ? 0 : O_NOFOLLOW));
         }
         const std::string& cur_dir = task.path;
         const bool need_slash = (!cur_dir.empty() && cur_dir.back() != '/');
         if (dfd >= 0) {
+          std::shared_ptr<const splm::fast::GitignoreNode> cur_gi = task.gi;
+          if (use_gitignore && !task.is_root) {
+            cur_gi = splm::fast::load_child_gitignore(cur_gi, dfd, task.canon);
+          }
 #if defined(__APPLE__)
           for (;;) {
             int n = ::getattrlistbulk(dfd, &al, bulk_buf.data(), bulk_buf.size(), 0);
@@ -1998,11 +2541,19 @@ size_t list_files_v2_streaming(const std::string& root_dir,
               p += rec_len;
               if (!name || name_len == 0) continue;
               if (name[0] == '.') {
-                if (opts.skip_hidden) continue;
+                if (skip_hidden) continue;
                 if (name_len == 1 || (name_len == 2 && name[1] == '.')) continue;
                 if (name_len == 4 && std::memcmp(name, ".git", 4) == 0) continue;
               }
+              const std::string_view name_sv(name, name_len);
               if (otype == VDIR) {
+                if (cur_gi && cur_gi->is_ignored(task.canon, name_sv, true)) continue;
+                std::string child_rel;
+                if (!glob_filter.empty()) {
+                  child_rel = join_rel(task.rel_prefix, name, name_len);
+                  if (glob_filter.should_skip_dir(child_rel, name_sv)) continue;
+                  child_rel.push_back('/');
+                }
                 std::string sub;
                 sub.reserve(cur_dir.size() + 1 + name_len);
                 sub.append(cur_dir);
@@ -2010,11 +2561,18 @@ size_t list_files_v2_streaming(const std::string& root_dir,
                 sub.append(name, name_len);
                 int sfd = -1;
                 if (open_q_fds.load(std::memory_order_relaxed) < kMaxQueuedDirFds) {
-                  sfd = ::openat(dfd, name, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+                  sfd = ::openat(dfd, name, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
                   if (sfd >= 0) open_q_fds.fetch_add(1, std::memory_order_relaxed);
                 }
-                local_stack.push_back({sfd, std::move(sub)});
+                std::string child_canon = use_gitignore ? join_canon(task.canon, name, name_len) : std::string{};
+                local_stack.push_back({sfd, std::move(sub), std::move(child_canon),
+                                       std::move(child_rel), cur_gi, false});
               } else if (otype == VREG) {
+                if (cur_gi && cur_gi->is_ignored(task.canon, name_sv, false)) continue;
+                if (!glob_filter.empty()) {
+                  std::string entry_rel = join_rel(task.rel_prefix, name, name_len);
+                  if (!glob_filter.match_file(entry_rel, name_sv)) continue;
+                }
                 ++local_count;
                 if (sink) {
                   out_buf.append(cur_dir);
@@ -2024,6 +2582,13 @@ size_t list_files_v2_streaming(const std::string& root_dir,
                   if (out_buf.size() >= MatchOutput::kFlushThreshold) {
                     sink->flush_buffer(out_buf);
                   }
+                } else if (paths_out) {
+                  std::string full;
+                  full.reserve(cur_dir.size() + 1 + name_len);
+                  full.append(cur_dir);
+                  if (need_slash) full.push_back('/');
+                  full.append(name, name_len);
+                  my_paths.push_back(std::move(full));
                 }
               }
             }
@@ -2038,7 +2603,7 @@ size_t list_files_v2_streaming(const std::string& root_dir,
               const char* name = ent->d_name;
               const size_t name_len = std::strlen(name);
               if (name[0] == '.') {
-                if (opts.skip_hidden) continue;
+                if (skip_hidden) continue;
                 if (name_len == 1 || (name_len == 2 && name[1] == '.')) continue;
                 if (name_len == 4 && std::memcmp(name, ".git", 4) == 0) continue;
               }
@@ -2050,12 +2615,27 @@ size_t list_files_v2_streaming(const std::string& root_dir,
                 is_dir = S_ISDIR(est.st_mode);
                 is_reg = S_ISREG(est.st_mode);
               }
+              const std::string_view name_sv(name, name_len);
               if (is_dir) {
+                if (cur_gi && cur_gi->is_ignored(task.canon, name_sv, true)) continue;
+                std::string child_rel;
+                if (!glob_filter.empty()) {
+                  child_rel = join_rel(task.rel_prefix, name, name_len);
+                  if (glob_filter.should_skip_dir(child_rel, name_sv)) continue;
+                  child_rel.push_back('/');
+                }
                 std::string sub = cur_dir;
                 if (need_slash) sub.push_back('/');
                 sub.append(name, name_len);
-                local_stack.push_back({-1, std::move(sub)});
+                std::string child_canon = use_gitignore ? join_canon(task.canon, name, name_len) : std::string{};
+                local_stack.push_back({-1, std::move(sub), std::move(child_canon),
+                                       std::move(child_rel), cur_gi, false});
               } else if (is_reg) {
+                if (cur_gi && cur_gi->is_ignored(task.canon, name_sv, false)) continue;
+                if (!glob_filter.empty()) {
+                  std::string entry_rel = join_rel(task.rel_prefix, name, name_len);
+                  if (!glob_filter.match_file(entry_rel, name_sv)) continue;
+                }
                 ++local_count;
                 if (sink) {
                   out_buf.append(cur_dir);
@@ -2065,6 +2645,13 @@ size_t list_files_v2_streaming(const std::string& root_dir,
                   if (out_buf.size() >= MatchOutput::kFlushThreshold) {
                     sink->flush_buffer(out_buf);
                   }
+                } else if (paths_out) {
+                  std::string full;
+                  full.reserve(cur_dir.size() + 1 + name_len);
+                  full.append(cur_dir);
+                  if (need_slash) full.push_back('/');
+                  full.append(name, name_len);
+                  my_paths.push_back(std::move(full));
                 }
               }
             }
@@ -2113,17 +2700,30 @@ size_t list_files_v2_streaming(const std::string& root_dir,
   for (auto& e : errors) if (e) std::rethrow_exception(e);
   size_t total = 0;
   for (size_t c : counts) total += c;
+  if (paths_out) {
+    paths_out->reserve(paths_out->size() + total);
+    for (auto& wp : wpaths) {
+      paths_out->insert(paths_out->end(),
+                        std::make_move_iterator(wp.begin()),
+                        std::make_move_iterator(wp.end()));
+    }
+  }
   return total;
 }
 
-size_t list_files_v2_indexed(const std::string& index_path, int out_fd) {
+size_t list_files_v2_indexed(const std::string& index_path,
+                             int out_fd,
+                             const GrepV2Options& opts,
+                             std::vector<std::string>* paths_out) {
   detail::IndexV2Reader reader(index_path);
   const uint32_t n = reader.num_files();
-  if (out_fd < 0 || n == 0) return n;
+  splm::fast::GlobFilter glob_filter(opts.globs);
+  const bool has_filter = !glob_filter.empty() || !opts.path_prefixes.empty();
 
-  FdSink sink(out_fd);
-  if (reader.paths_nul_terminated()) {
-    // SPLMIDX2 stores all paths contiguously separated by '\0': replace '\0' -> '\n' in 64 KiB chunks!
+  if (!has_filter && !paths_out && out_fd < 0) return n;
+
+  if (!has_filter && !paths_out && out_fd >= 0 && reader.paths_nul_terminated()) {
+    FdSink sink(out_fd);
     const std::string_view blob = reader.paths_blob_view();
     std::string chunk;
     chunk.reserve(64 * 1024);
@@ -2140,16 +2740,34 @@ size_t list_files_v2_indexed(const std::string& index_path, int out_fd) {
     return n;
   }
 
+  std::unique_ptr<FdSink> sink;
+  if (out_fd >= 0) sink = std::make_unique<FdSink>(out_fd);
   std::string buf;
-  buf.reserve(64 * 1024);
+  if (sink) buf.reserve(64 * 1024);
+  if (paths_out) paths_out->reserve(paths_out->size() + n);
+
+  size_t count = 0;
   for (uint32_t d = 0; d < n; ++d) {
     const std::string_view p = reader.path(d);
-    buf.append(p);
-    buf.push_back('\n');
-    if (buf.size() >= MatchOutput::kFlushThreshold) sink.flush_buffer(buf);
+    if (has_filter) {
+      const std::string_view rel = opts.strip_root.empty()
+          ? p
+          : splm::fast::GlobFilter::strip_root(p, opts.strip_root);
+      if (!opts.path_prefixes.empty() && !matches_any_prefix(rel, opts.path_prefixes)) continue;
+      if (!glob_filter.empty() &&
+          !glob_filter.match_file(rel, splm::fast::GlobFilter::basename_of(rel))) continue;
+    }
+    ++count;
+    if (sink) {
+      buf.append(p);
+      buf.push_back('\n');
+      if (buf.size() >= MatchOutput::kFlushThreshold) sink->flush_buffer(buf);
+    } else if (paths_out) {
+      paths_out->emplace_back(p.data(), p.size());
+    }
   }
-  if (!buf.empty()) sink.flush_buffer(buf);
-  return n;
+  if (sink && !buf.empty()) sink->flush_buffer(buf);
+  return count;
 }
 
 std::vector<size_t> grep_v2_batch_counts(const std::string& target,
@@ -2302,6 +2920,33 @@ GrepV2Stats GrepV2Session::search_formatted(const std::string& pattern,
 #endif
   return run_indexed_impl(impl_->index, pattern, opts, p, impl_->aot,
                           nullptr, &chunks, nullptr, &impl_->workers);
+}
+
+size_t GrepV2Session::list_files(std::vector<std::string>& paths_out,
+                                 const GrepV2Options& opts) const {
+  const uint32_t n = impl_->index.num_files();
+  splm::fast::GlobFilter glob_filter(opts.globs);
+  const bool has_filter = !glob_filter.empty() || !opts.path_prefixes.empty();
+  paths_out.reserve(paths_out.size() + n);
+  size_t count = 0;
+  for (uint32_t d = 0; d < n; ++d) {
+    const std::string_view p = impl_->index.path(d);
+    const std::string_view rel = opts.strip_root.empty()
+        ? p
+        : splm::fast::GlobFilter::strip_root(p, opts.strip_root);
+    if (has_filter) {
+      if (!opts.path_prefixes.empty() && !matches_any_prefix(rel, opts.path_prefixes)) continue;
+      if (!glob_filter.empty() &&
+          !glob_filter.match_file(rel, splm::fast::GlobFilter::basename_of(rel))) continue;
+    }
+    ++count;
+    paths_out.emplace_back(rel.data(), rel.size());
+  }
+  return count;
+}
+
+uint32_t GrepV2Session::num_files() const noexcept {
+  return impl_->index.num_files();
 }
 
 }  // namespace splm::grep_v2

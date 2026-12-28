@@ -1487,6 +1487,8 @@ IndexV2Stats build_trigram_index_v2(const std::string& root_dir,
   splm::fast::GrepOptions fopts;
   fopts.skip_hidden = opts.skip_hidden;
   fopts.skip_binary = opts.skip_binary;
+  fopts.no_ignore = opts.no_ignore;
+  fopts.globs = opts.globs;
   fopts.threads = opts.threads;
   fopts.snapshot = opts.snapshot;
   fopts.compress_snapshot = opts.compress_snapshot;

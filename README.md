@@ -8,15 +8,16 @@
   High-performance systems engines in C++23, SIMD (ARM64 NEON / x86-64 SSE2), and Apple Silicon Metal GPU.
 </p>
 
-This monorepo launches with **`packages/sup`** (`sup`, `sup-aot`, `supd`, and `sup-metal`), a unified code search suite covering unindexed streaming CLI search, microsecond AOT trigram-indexed snapshots, Apple Silicon Metal GPU benchmark scanning, and a multi-version layered Git HTTP search daemon.
+This monorepo launches with **`packages/sup`** (`sup`, `sup-aot`, `sup-mcp`, `supd`, and `sup-metal`), a unified code search suite built for developers and AI coding agents — covering `.gitignore`-aware NEON/AVX2 CLI search, microsecond AOT trigram snapshots, a native zero-dependency MCP server, Apple Silicon Metal GPU scanning, and a multi-version layered Git HTTP search daemon.
 
 ## What ships in `packages/sup`
 
-All sibling binaries ship together in the same directory so `sup aot`, `sup gpu`, and `sup serve` dispatch seamlessly (including through symlinks).
+All sibling binaries ship together in the same directory so `sup mcp`, `sup aot`, `sup gpu`, and `sup serve` dispatch seamlessly (including through symlinks).
 
 | Binary | Mode | Role |
 |---|---|---|
-| `sup` | Unified CLI | Fast NEON/AVX2 unindexed scanner (`sup <pat> [path]`), index builder (`sup index`), plus wrapper subcommands (`sup aot`, `sup gpu`, `sup serve`) |
+| `sup` | Unified CLI | Fast `.gitignore`-aware NEON/AVX2 scanner (`sup <pat> [path...]`), index builder (`sup index`), structured `--json` / `--per-file` output, plus wrapper subcommands (`sup mcp`, `sup aot`, `sup gpu`, `sup serve`) |
+| `sup-mcp` | MCP Server (stdio) | Zero-dependency C++23 JSON-RPC 2.0 MCP server for AI coding agents (`sup_search`, `sup_search_batch`, `sup_files`, `sup_index_status`) backed by a warm in-memory snapshot |
 | `sup-aot` | Indexed Snapshot | Zero-daemon AOT neural-planned trigram snapshot engine (`13.0 us` warm on 908 KiB; `104.2 us` warm on 22.85 MiB BIND 9) |
 | `supd` | Multi-Version HTTP Daemon | Content-addressed `BlobStore` + immutable base/delta Git layers (`libgit2`), `Explain` query telemetry, Prometheus `/metrics`, Helm chart, and Docker image |
 | `sup-metal` | Apple Silicon GPU (macOS only) | Coalesced SWAR 32-core Metal GPU **benchmark scanner** over unified memory — prints JSON timings and match counts, not matching lines (`52.5–60.6 GB/s`) |
@@ -29,7 +30,7 @@ All sibling binaries ship together in the same directory so `sup aot`, `sup gpu`
 
 Prebuilt zero-dependency CLI archives (`sup-linux-x86_64.tar.gz`, `sup-linux-arm64.tar.gz`, `sup-macos-arm64.tar.gz`) and `SHA256SUMS` ship on [GitHub Releases](https://github.com/neurovariant/Superior/releases):
 
-- **Included in portable archives:** `sup` and `sup-aot` (plus `sup-metal` on Apple Silicon macOS). Zero third-party runtime dependencies beyond standard OS libraries.
+- **Included in portable archives:** `sup`, `sup-aot`, and `sup-mcp` (plus `sup-metal` on Apple Silicon macOS). Zero third-party runtime dependencies beyond standard OS libraries.
 - **For `supd` (`sup serve`):** Use Docker (below), Homebrew, or build from source so `libgit2`, `zstd`, and `re2` match your platform ABI cleanly.
 
 One-liner:
@@ -54,7 +55,7 @@ Download the matching `sup-<target>.tar.gz` and `SHA256SUMS` from [GitHub Releas
 
 ### Option 3: Homebrew tap (macOS / Linux — includes `supd`)
 
-Installs `sup`, `sup-aot`, `supd`, and (on macOS) `sup-metal` together from [`neurovariant/homebrew-sup`](https://github.com/neurovariant/homebrew-sup):
+Installs `sup`, `sup-aot`, `sup-mcp`, `supd`, and (on macOS) `sup-metal` together from [`neurovariant/homebrew-sup`](https://github.com/neurovariant/homebrew-sup):
 
 ```sh
 brew tap neurovariant/sup
@@ -72,6 +73,29 @@ ctest --test-dir build --output-on-failure
 cmake --install build --prefix ~/.local
 ```
 
+## MCP Server for AI Coding Agents (`sup mcp`)
+
+`sup mcp` (`sup-mcp`) is a native zero-dependency C++23 MCP server over stdio JSON-RPC 2.0. On the first indexed search, it builds a private `.gitignore`-aware `SPLMIDX2` snapshot and pins a warm `GrepV2Session` in memory so subsequent agent searches and batches complete in microseconds without burning context tokens.
+
+Add one block to Claude Code, Cursor, Antigravity, or Codex MCP config:
+
+```json
+{
+  "mcpServers": {
+    "superior": {
+      "command": "sup",
+      "args": ["mcp", "/path/to/your/repo"]
+    }
+  }
+}
+```
+
+Exposed MCP tools (all paths strictly sandboxed inside `workspace_root` and returned relative to it):
+- **`sup_search`** — Warm indexed or live search with `path`/`paths`, `glob`/`globs`, `regex`, `pcre`, `word`, `context_lines`, `max_results`, `max_per_file`, `max_line_chars`, and `top_files` summary.
+- **`sup_search_batch`** — Run 1–25 queries in one round-trip against the warm snapshot session.
+- **`sup_files`** — Sorted `.gitignore`-aware workspace file listing with `path`, `glob`/`globs`, and `max_files`.
+- **`sup_index_status`** — Inspect snapshot stats (`files_indexed`, `bytes_indexed`, `build_ms`) or force `rebuild: true`.
+
 ## Quick start
 
 ### Use the unified `sup` CLI
@@ -80,13 +104,17 @@ cmake --install build --prefix ~/.local
 # Check version across sibling binaries
 sup --version
 sup aot --version
+sup mcp --version
 sup serve --version
 
-# 1. Fast non-indexed NEON/AVX2 scan
+# 1. Fast .gitignore-aware NEON/AVX2 scan (supports multi-path, globs, word-boundary, context, caps)
 sup -c "BlobStore" packages/sup
+sup -c --per-file "BlobStore" packages/sup/src packages/sup/include
+sup -w -g "*.hpp" -C 2 --max-matches 20 "BlobStore" packages/sup
+sup --json -g "*.cpp" "BlobStore" packages/sup
 
-# 2. Build a trigram snapshot index and query in microseconds
-sup aot index --snapshot --no-ignore packages/sup repo.idx
+# 2. Build a .gitignore-aware trigram snapshot index and query in microseconds
+sup aot index --snapshot packages/sup repo.idx
 sup aot -c -I repo.idx "BlobStore"
 
 # 3. Apple Silicon Metal GPU benchmark scan (macOS only; outputs JSON timings and match counts)

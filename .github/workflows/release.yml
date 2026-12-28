@@ -51,10 +51,11 @@ jobs:
             -DCMAKE_CXX_COMPILER=${{ matrix.cxx }} \
             -DSUP_BUILD_DAEMON=OFF
           if [ "$(uname -s)" = "Darwin" ]; then
-            cmake --build build --target sup sup-aot sup-metal -j4
+            cmake --build build --target sup sup-aot sup-mcp sup-metal sup_agent_tests -j4
           else
-            cmake --build build --target sup sup-aot -j4
+            cmake --build build --target sup sup-aot sup-mcp sup_agent_tests -j4
           fi
+          ctest --test-dir build -R '^sup_agent_tests$' --output-on-failure
           cmake --install build --prefix stage
 
       - name: Smoke test portable CLI binaries
@@ -63,6 +64,8 @@ jobs:
           ./stage/bin/sup --help
           ./stage/bin/sup aot --version
           ./stage/bin/sup aot --help
+          ./stage/bin/sup mcp --version
+          ./stage/bin/sup mcp --help
           ./stage/bin/sup -c "BlobStore" packages/sup
           ./stage/bin/sup aot index --snapshot packages/sup /tmp/smoke.idx
           ./stage/bin/sup aot -c -I /tmp/smoke.idx "BlobStore"
@@ -82,7 +85,7 @@ jobs:
       - name: Verify zero third-party shared library dependencies
         run: |
           if [ "$(uname -s)" = "Darwin" ]; then
-            for bin in sup sup-aot sup-metal; do
+            for bin in sup sup-aot sup-mcp sup-metal; do
               echo "=== otool -L ${bin} ==="
               otool -L "./stage/bin/${bin}"
               if otool -L "./stage/bin/${bin}" | grep -q "/opt/homebrew\|/usr/local"; then
@@ -91,7 +94,7 @@ jobs:
               fi
             done
           else
-            for bin in sup sup-aot; do
+            for bin in sup sup-aot sup-mcp; do
               echo "=== ldd ${bin} ==="
               ldd "./stage/bin/${bin}"
               if ldd "./stage/bin/${bin}" | grep -qE "libgit2|libzstd|libre2|libabsl"; then
@@ -107,7 +110,7 @@ jobs:
         run: |
           pkg_dir="dist/sup-${TARGET}"
           mkdir -p "${pkg_dir}"
-          cp stage/bin/sup stage/bin/sup-aot "${pkg_dir}/"
+          cp stage/bin/sup stage/bin/sup-aot stage/bin/sup-mcp "${pkg_dir}/"
           if [ -f stage/bin/sup-metal ]; then
             cp stage/bin/sup-metal "${pkg_dir}/"
           fi

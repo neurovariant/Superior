@@ -100,6 +100,8 @@ struct GrepMatch {
   std::string path;
   uint32_t line_no = 0;
   std::string line;
+  std::vector<std::string> before;
+  std::vector<std::string> after;
 };
 
 struct GrepV2Options {
@@ -116,6 +118,19 @@ struct GrepV2Options {
   bool snapshot = false;
   bool compress_snapshot = false;
   bool line_index = false;
+
+  // Agent-ready filtering, context & output-budget controls
+  std::vector<std::string> globs;         // -g / --glob (repeatable)
+  std::vector<std::string> path_prefixes; // optional indexed path prefix filters
+  std::string strip_root;                 // optional root prefix for glob matching on indexed paths
+  bool word_regexp = false;               // -w / --word-regexp
+  uint32_t before_context = 0;            // -B / --before-context
+  uint32_t after_context = 0;             // -A / --after-context
+  size_t max_count = 0;                   // -m / --max-count (max matching lines per file; 0 = unlimited)
+  size_t max_emitted_per_file = 0;        // cap emitted matches per file while still counting all matches (0 = unlimited)
+  size_t max_matches = 0;                 // --max-matches (max total matching lines returned; 0 = unlimited)
+  size_t max_line_chars = 0;              // --max-line-chars (truncate line text at N bytes + "..."; 0 = unlimited)
+  bool collect_file_counts = false;       // populate GrepV2Stats::file_counts for --per-file / --json / MCP
 
   // Neural planner options
   bool use_aot_policy = false;   // true => pure C++23 AOT NEON/AVX2 neural policy (< 1 us, zero MLX)
@@ -142,6 +157,7 @@ struct GrepV2Stats {
   double search_ms = 0.0;
   double elapsed_ms = 0.0;
   GrepPlan plan;
+  std::vector<std::pair<std::string, size_t>> file_counts;
 };
 
 struct IndexV2Stats {
@@ -294,10 +310,13 @@ GrepV2Stats grep_v2_indexed_to_fd(const std::string& index_path,
 // Fast parallel file enumeration (--files) and multi-pattern count (--batch-count).
 size_t list_files_v2_streaming(const std::string& root_dir,
                                const GrepV2Options& opts,
-                               int out_fd);
+                               int out_fd,
+                               std::vector<std::string>* paths_out = nullptr);
 
 size_t list_files_v2_indexed(const std::string& index_path,
-                             int out_fd);
+                             int out_fd,
+                             const GrepV2Options& opts = {},
+                             std::vector<std::string>* paths_out = nullptr);
 
 std::vector<size_t> grep_v2_batch_counts(const std::string& target,
                                          const std::vector<std::string>& patterns,
@@ -333,6 +352,12 @@ class GrepV2Session {
   GrepV2Stats search_formatted(const std::string& pattern,
                                const GrepV2Options& opts,
                                std::vector<std::string>& chunks) const;
+
+  // Enumerate all indexed paths in this resident snapshot.
+  size_t list_files(std::vector<std::string>& paths_out,
+                    const GrepV2Options& opts = {}) const;
+
+  uint32_t num_files() const noexcept;
 
  private:
   struct Impl;

@@ -111,7 +111,7 @@ main() {
 
   mkdir -p "$SUP_INSTALL_DIR"
   installed=""
-  for bin in sup sup-aot sup-metal; do
+  for bin in sup sup-aot sup-mcp sup-metal; do
     if [ -f "${bin_src}/${bin}" ]; then
       cp "${bin_src}/${bin}" "${SUP_INSTALL_DIR}/${bin}"
       chmod 0755 "${SUP_INSTALL_DIR}/${bin}"

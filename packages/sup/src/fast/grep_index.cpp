@@ -3,6 +3,7 @@
 #endif
 
 #include "grep_index.hpp"
+#include "splm/fast/path_filter.hpp"
 
 #include <algorithm>
 #include <array>
@@ -631,10 +632,34 @@ std::vector<std::string> enumerate_files(const std::string& root_dir,
     return out;
   };
 
-  std::deque<std::string> q;
-  q.push_back(root_dir);
+  const bool skip_hidden = opts.skip_hidden && !opts.no_ignore;
+  const bool use_gitignore = !opts.no_ignore;
+  GlobFilter glob_filter(opts.globs);
+
+  std::string root_canon;
+  std::shared_ptr<const GitignoreNode> root_gi;
+  if (use_gitignore) {
+    root_gi = load_root_gitignore(root_dir, &root_canon);
+  }
+
+  struct EnumDir {
+    std::string path;
+    std::string canon;
+    std::string rel_prefix;  // "" at root, "a/b/" in subdirs
+    std::shared_ptr<const GitignoreNode> gi;
+    bool is_root = false;
+  };
+  std::deque<EnumDir> q;
+  q.push_back({root_dir, root_canon, {}, root_gi, true});
   std::unordered_set<DirId, DirIdHash> visited_dirs;
-  bool is_root = true;
+
+  auto join_rel = [](const std::string& rel_prefix, const char* nm, size_t nlen) {
+    std::string out;
+    out.reserve(rel_prefix.size() + nlen);
+    out.append(rel_prefix);
+    out.append(nm, nlen);
+    return out;
+  };
 
 #if defined(__APPLE__)
   struct attrlist al{};
@@ -645,10 +670,10 @@ std::vector<std::string> enumerate_files(const std::string& root_dir,
 #endif
 
   while (!q.empty()) {
-    std::string dp = std::move(q.front());
+    EnumDir item = std::move(q.front());
     q.pop_front();
-    const int open_flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC | (is_root ? 0 : O_NOFOLLOW);
-    is_root = false;
+    const std::string& dp = item.path;
+    const int open_flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC | (item.is_root ? 0 : O_NOFOLLOW);
 
 #if defined(__APPLE__)
     int dirfd = ::open(dp.c_str(), open_flags);
@@ -662,6 +687,10 @@ std::vector<std::string> enumerate_files(const std::string& root_dir,
         ::close(dirfd);
         continue;
       }
+    }
+    std::shared_ptr<const GitignoreNode> cur_gi = item.gi;
+    if (use_gitignore && !item.is_root) {
+      cur_gi = load_child_gitignore(cur_gi, dirfd, item.canon);
     }
     bool bulk_failed = false;
     bool any_bulk = false;
@@ -708,7 +737,7 @@ std::vector<std::string> enumerate_files(const std::string& root_dir,
         if (nm[0] == '.') {
           if (nm[1] == '\0' || (nm[1] == '.' && nm[2] == '\0')) continue;
           if (std::strcmp(nm, ".git") == 0) continue;
-          if (opts.skip_hidden) continue;
+          if (skip_hidden) continue;
         }
         if (otype == VNON) {
           struct stat st{};
@@ -723,9 +752,20 @@ std::vector<std::string> enumerate_files(const std::string& root_dir,
         const size_t slen = (attr_nlen > 0 && nm[attr_nlen - 1] == '\0')
                                 ? static_cast<size_t>(attr_nlen - 1)
                                 : std::strlen(nm);
+        const std::string_view name_sv(nm, slen);
         if (otype == VDIR) {
-          q.push_back(join(dp, nm, slen));
+          if (cur_gi && cur_gi->is_ignored(item.canon, name_sv, true)) continue;
+          std::string child_rel = join_rel(item.rel_prefix, nm, slen);
+          if (!glob_filter.empty() && glob_filter.should_skip_dir(child_rel, name_sv)) continue;
+          child_rel.push_back('/');
+          std::string child_canon = use_gitignore ? join(item.canon, nm, slen) : std::string{};
+          q.push_back({join(dp, nm, slen), std::move(child_canon), std::move(child_rel), cur_gi, false});
         } else if (otype == VREG) {
+          if (cur_gi && cur_gi->is_ignored(item.canon, name_sv, false)) continue;
+          if (!glob_filter.empty()) {
+            std::string entry_rel = join_rel(item.rel_prefix, nm, slen);
+            if (!glob_filter.match_file(entry_rel, name_sv)) continue;
+          }
           if (!is_output_file(dirfd, nm, slen)) {
             files.push_back(join(dp, nm, slen));
           }
@@ -755,6 +795,10 @@ std::vector<std::string> enumerate_files(const std::string& root_dir,
         continue;
       }
     }
+    std::shared_ptr<const GitignoreNode> cur_gi = item.gi;
+    if (use_gitignore && !item.is_root) {
+      cur_gi = load_child_gitignore(cur_gi, dirfd, item.canon);
+    }
     DIR* d = ::fdopendir(dirfd);
     if (!d) {
       ::close(dirfd);
@@ -777,7 +821,7 @@ std::vector<std::string> enumerate_files(const std::string& root_dir,
       if (nm[0] == '.') {
         if (nm[1] == '\0' || (nm[1] == '.' && nm[2] == '\0')) continue;
         if (std::strcmp(nm, ".git") == 0) continue;
-        if (opts.skip_hidden) continue;
+        if (skip_hidden) continue;
       }
       unsigned char dtype = ent->d_type;
       if (dtype == DT_UNKNOWN) {
@@ -791,9 +835,20 @@ std::vector<std::string> enumerate_files(const std::string& root_dir,
         }
       }
       const size_t slen = std::strlen(nm);
+      const std::string_view name_sv(nm, slen);
       if (dtype == DT_DIR) {
-        q.push_back(join(dp, nm, slen));
+        if (cur_gi && cur_gi->is_ignored(item.canon, name_sv, true)) continue;
+        std::string child_rel = join_rel(item.rel_prefix, nm, slen);
+        if (!glob_filter.empty() && glob_filter.should_skip_dir(child_rel, name_sv)) continue;
+        child_rel.push_back('/');
+        std::string child_canon = use_gitignore ? join(item.canon, nm, slen) : std::string{};
+        q.push_back({join(dp, nm, slen), std::move(child_canon), std::move(child_rel), cur_gi, false});
       } else if (dtype == DT_REG) {
+        if (cur_gi && cur_gi->is_ignored(item.canon, name_sv, false)) continue;
+        if (!glob_filter.empty()) {
+          std::string entry_rel = join_rel(item.rel_prefix, nm, slen);
+          if (!glob_filter.match_file(entry_rel, name_sv)) continue;
+        }
         if (!is_output_file(dfd, nm, slen)) {
           files.push_back(join(dp, nm, slen));
         }

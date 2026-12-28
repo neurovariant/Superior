@@ -13,6 +13,8 @@ struct GrepMatch {
   std::string path;
   uint32_t line_no = 0;
   std::string line;
+  std::vector<std::string> before;
+  std::vector<std::string> after;
 };
 
 struct GrepOptions {
@@ -21,7 +23,7 @@ struct GrepOptions {
   bool files_only = false;       // -l: print only filenames with >= 1 match
   bool skip_hidden = true;       // match ripgrep default (skip .git, hidden dirs/files)
   bool skip_binary = true;       // skip files with NUL byte in first 4KB (match ripgrep)
-  bool no_ignore = false;        // if true, search hidden/dotfiles too (except .git)
+  bool no_ignore = false;        // if true, disable .gitignore and search hidden/dotfiles too (except .git)
   int threads = 0;               // 0 = auto-detect hardware_concurrency()
   std::string index_path;        // non-empty => use trigram inverted index (.splm_idx)
   bool snapshot = false;          // Embed text when building. Rebuild to reflect edits.
@@ -29,6 +31,15 @@ struct GrepOptions {
   bool line_index = false;        // --line-index: embed line-level accelerator for dense trigrams (requires snapshot)
   bool regex = false;             // -E: line-oriented regular expression
   bool pcre = false;              // -P: PCRE2-style lookahead/lookbehind/backreferences (zero external deps)
+  std::vector<std::string> globs; // -g / --glob: repeatable include/exclude globs
+  bool word_regexp = false;       // -w / --word-regexp: whole-word boundary matching
+  uint32_t before_context = 0;    // -B / --before-context
+  uint32_t after_context = 0;     // -A / --after-context
+  size_t max_count = 0;           // -m / --max-count: max matching lines per file (0 = unlimited)
+  size_t max_emitted_per_file = 0; // --max-per-file: cap emitted matches per file while still counting all matches (0 = unlimited)
+  size_t max_matches = 0;         // --max-matches: max total matching lines returned globally (0 = unlimited)
+  size_t max_line_chars = 0;      // --max-line-chars: truncate emitted line text at N bytes + "..." (0 = unlimited)
+  bool collect_file_counts = false;  // populate GrepStats::file_counts for --per-file / --json
 };
 
 struct GrepStats {
@@ -37,6 +48,7 @@ struct GrepStats {
   size_t lines_matched = 0;
   size_t bytes_scanned = 0;
   double elapsed_ms = 0.0;
+  std::vector<std::pair<std::string, size_t>> file_counts;
 };
 
 struct IndexStats {
@@ -101,10 +113,12 @@ size_t list_files_streaming_to_fd(const std::string& root_dir,
                                   int out_fd);
 
 size_t list_files_indexed(const std::string& index_path,
-                          std::vector<std::string>* paths_out = nullptr);
+                          std::vector<std::string>* paths_out = nullptr,
+                          const GrepOptions& opts = {});
 
 size_t list_files_indexed_to_fd(const std::string& index_path,
-                                int out_fd);
+                                int out_fd,
+                                const GrepOptions& opts = {});
 
 // ============================================================================
 // SPLMIDX2 trigram index and snapshot sessions
