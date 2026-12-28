@@ -356,7 +356,8 @@ Value build_tools_list() {
     props.set("cwd", schema_prop(
         "string",
         "Alias for 'workspace'. Optional workspace directory path to search."));
-    props.set("pattern", schema_prop("string", "Search pattern. Literal text by default; set regex=true or pcre=true for regex."));
+    props.set("pattern", schema_prop("string", "Required search pattern (alias: query). Literal text by default; set regex=true or pcre=true for regex."));
+    props.set("query", schema_prop("string", "Alias for 'pattern'. Search pattern."));
     props.set("path", schema_prop("string", "Optional relative file or directory path inside the workspace."));
     props.set("paths", schema_string_array_prop("Optional list of relative file or directory paths inside the workspace."));
     props.set("glob", schema_prop("string", "Optional glob filter (e.g. '*.cpp'). Prefix '!' to exclude (e.g. '!tests/**')."));
@@ -373,9 +374,6 @@ Value build_tools_list() {
     props.set("mode", schema_enum_prop("Search engine mode. Leave 'auto' unless debugging.", {"auto", "indexed", "live"}));
     props.set("include_ignored", schema_prop("boolean", "Search ignored and hidden files too (default false; uses live mode)."));
     schema.set("properties", std::move(props));
-    Value req = Value::array();
-    req.push("pattern");
-    schema.set("required", std::move(req));
     t.set("inputSchema", std::move(schema));
     tools.push(std::move(t));
   }
@@ -398,7 +396,8 @@ Value build_tools_list() {
     Value qprops = Value::object();
     qprops.set("workspace", schema_prop("string", "Optional workspace override for this query (alias: cwd)."));
     qprops.set("cwd", schema_prop("string", "Alias for 'workspace' for this query."));
-    qprops.set("pattern", schema_prop("string", "Search pattern for this query."));
+    qprops.set("pattern", schema_prop("string", "Required search pattern for this query (alias: query)."));
+    qprops.set("query", schema_prop("string", "Alias for 'pattern' for this query."));
     qprops.set("case_insensitive", schema_prop("boolean", "Ignore ASCII letter case (default false)."));
     qprops.set("regex", schema_prop("boolean", "Treat pattern as a regular expression (default false)."));
     qprops.set("pcre", schema_prop("boolean", "Enable PCRE2 mode (default false)."));
@@ -417,16 +416,13 @@ Value build_tools_list() {
     Value qitem = Value::object();
     qitem.set("type", "object");
     qitem.set("properties", std::move(qprops));
-    Value qreq = Value::array();
-    qreq.push("pattern");
-    qitem.set("required", std::move(qreq));
 
     Value queries_prop = Value::object();
     queries_prop.set("type", "array");
     queries_prop.set("minItems", 1);
     queries_prop.set("maxItems", 25);
     queries_prop.set("items", std::move(qitem));
-    queries_prop.set("description", "Array of 1 to 25 search query objects.");
+    queries_prop.set("description", "Array of 1 to 25 search query objects (or plain pattern strings). Alias: patterns.");
     props.set("workspace", schema_prop(
         "string",
         "Optional default workspace for all queries in this batch (alias: cwd)."));
@@ -437,9 +433,6 @@ Value build_tools_list() {
     props.set("max_line_chars", schema_prop("integer", "Shared line truncation limit (40..2000, default 300)."));
     props.set("mode", schema_enum_prop("Shared search mode (default 'auto').", {"auto", "indexed", "live"}));
     schema.set("properties", std::move(props));
-    Value req = Value::array();
-    req.push("queries");
-    schema.set("required", std::move(req));
     t.set("inputSchema", std::move(schema));
     tools.push(std::move(t));
   }
@@ -661,17 +654,29 @@ ValidatedSearchArgs validate_search_query_args(const Value& args,
                                                const char* context = "sup_search") {
   validate_known_keys(
       args,
-      {"workspace", "cwd", "pattern", "path", "paths", "glob", "globs",
+      {"workspace", "cwd", "pattern", "query", "path", "paths", "glob", "globs",
        "case_insensitive", "regex", "pcre", "word", "context_lines",
        "max_results", "max_per_file", "max_line_chars", "offset",
        "mode", "include_ignored"},
       context);
   ValidatedSearchArgs out;
   const Value* pat_v = args.get("pattern");
-  if (!pat_v || !pat_v->is_string() || pat_v->as_string().empty()) {
-    throw std::invalid_argument("'pattern' is required and must be a non-empty string");
+  const Value* qry_v = args.get("query");
+  if (pat_v && !pat_v->is_string()) {
+    throw std::invalid_argument("'pattern' must be a string");
   }
-  out.pattern = pat_v->as_string();
+  if (qry_v && !qry_v->is_string()) {
+    throw std::invalid_argument("'query' must be a string");
+  }
+  const bool has_pat = pat_v && !pat_v->as_string().empty();
+  const bool has_qry = qry_v && !qry_v->as_string().empty();
+  if (has_pat && has_qry && pat_v->as_string() != qry_v->as_string()) {
+    throw std::invalid_argument("Conflicting 'pattern' and 'query' parameters; specify only one");
+  }
+  if (!has_pat && !has_qry) {
+    throw std::invalid_argument("'pattern' (or alias 'query') is required and must be a non-empty string");
+  }
+  out.pattern = has_pat ? pat_v->as_string() : qry_v->as_string();
 
   if (const Value* v = args.get("case_insensitive")) {
     if (!v->is_bool()) throw std::invalid_argument("'case_insensitive' must be a boolean");
@@ -899,6 +904,9 @@ Value build_uncached_status_summary(const std::string& workspace_root) {
   Value res = Value::object();
   res.set("workspace_root", workspace_root);
   res.set("workspace", workspace_root);
+  res.set("ready_to_search", true);
+  res.set("auto_indexes_on_first_search", true);
+  res.set("status", "ready_will_auto_index");
   res.set("indexed", false);
   res.set("stale", false);
   res.set("index_age_ms", static_cast<int64_t>(0));
@@ -910,6 +918,9 @@ Value build_uncached_status_summary(const std::string& workspace_root) {
   res.set("overlay_dirty_files", static_cast<size_t>(0));
   res.set("overlay_created_files", static_cast<size_t>(0));
   res.set("overlay_deleted_files", static_cast<size_t>(0));
+  res.set("hint",
+          "Ready to search now: call sup_search or sup_search_batch directly. "
+          "The workspace snapshot builds automatically on the first search (typically milliseconds) and tracks edits live.");
   return res;
 }
 
@@ -1729,6 +1740,9 @@ class WorkspaceEngine {
     Value res = Value::object();
     res.set("workspace_root", workspace_root_);
     res.set("workspace", workspace_root_);
+    res.set("ready_to_search", true);
+    res.set("auto_indexes_on_first_search", true);
+    res.set("status", is_indexed ? "ready_indexed" : "ready_will_auto_index");
     res.set("indexed", is_indexed);
     res.set("stale", stale);
     res.set("index_age_ms", age_ms);
@@ -1740,6 +1754,11 @@ class WorkspaceEngine {
     res.set("overlay_dirty_files", dirty_files_.size());
     res.set("overlay_created_files", created_files_.size());
     res.set("overlay_deleted_files", deleted_files_.size());
+    if (!is_indexed) {
+      res.set("hint",
+              "Ready to search now: call sup_search or sup_search_batch directly. "
+              "The workspace snapshot builds automatically on the first search (typically milliseconds) and tracks edits live.");
+    }
     return res;
   }
 
@@ -2266,14 +2285,19 @@ class WorkspaceManager {
   }
 
   Value handle_search_batch(const Value& args) {
-    validate_known_keys(args, {"workspace", "cwd", "queries", "max_line_chars", "mode"}, "sup_search_batch");
+    validate_known_keys(args, {"workspace", "cwd", "queries", "patterns", "max_line_chars", "mode"}, "sup_search_batch");
     const Value* qv = args.get("queries");
-    if (!qv || !qv->is_array()) {
-      throw std::invalid_argument("'queries' is required and must be an array of 1..25 query objects");
+    const Value* pv = args.get("patterns");
+    if (qv && pv) {
+      throw std::invalid_argument("Specify either 'queries' or alias 'patterns', not both");
     }
-    const auto& queries = qv->as_array();
+    const Value* list_v = qv ? qv : pv;
+    if (!list_v || !list_v->is_array()) {
+      throw std::invalid_argument("'queries' (or alias 'patterns') is required and must be an array of 1..25 query objects or pattern strings");
+    }
+    const auto& queries = list_v->as_array();
     if (queries.empty() || queries.size() > 25) {
-      throw std::invalid_argument("'queries' must contain between 1 and 25 query objects");
+      throw std::invalid_argument("'queries' must contain between 1 and 25 query entries");
     }
 
     const int64_t shared_max_line_chars = parse_strict_int_param(args, "max_line_chars", 300, 40, 2000);
@@ -2298,11 +2322,18 @@ class WorkspaceManager {
     double total_freshness_us = 0.0;
     Value results = Value::array();
 
-    for (const auto& q : queries) {
+    for (const auto& raw_q : queries) {
       try {
-        if (!q.is_object()) {
-          throw std::invalid_argument("Each entry in 'queries' must be an object");
+        Value coerced_q;
+        const Value* q_ptr = &raw_q;
+        if (raw_q.is_string()) {
+          coerced_q = Value::object();
+          coerced_q.set("pattern", raw_q.as_string());
+          q_ptr = &coerced_q;
+        } else if (!raw_q.is_object()) {
+          throw std::invalid_argument("Each entry in 'queries' must be a query object or pattern string");
         }
+        const Value& q = *q_ptr;
         // Validate ALL query arguments BEFORE resolving workspace / touching LRU / building index!
         const ValidatedSearchArgs vq = validate_search_query_args(
             q, /*max_results=*/20, /*max_per_file=*/5, shared_max_line_chars, shared_mode, "sup_search_batch.queries[]");
@@ -2351,9 +2382,13 @@ class WorkspaceManager {
       } catch (const std::exception& e) {
         Value err_obj = Value::object();
         std::string pat;
-        if (q.is_object()) {
-          if (const Value* pv = q.get("pattern"); pv && pv->is_string()) {
-            pat = pv->as_string();
+        if (raw_q.is_string()) {
+          pat = raw_q.as_string();
+        } else if (raw_q.is_object()) {
+          if (const Value* pat_p = raw_q.get("pattern"); pat_p && pat_p->is_string()) {
+            pat = pat_p->as_string();
+          } else if (const Value* qry_p = raw_q.get("query"); qry_p && qry_p->is_string()) {
+            pat = qry_p->as_string();
           }
         }
         err_obj.set("pattern", pat);
@@ -2632,9 +2667,12 @@ int main(int argc, char** argv) try {
       res.set("capabilities", std::move(caps));
       res.set("serverInfo", std::move(info));
       res.set("instructions",
-              "Use sup_search_batch whenever you need 2 or more searches to save round-trips. "
-              "Use sup_search for a single search and sup_files to list files by path or glob. "
-              "Do not call sup_index_status before searching; snapshots build and track file edits automatically.");
+              "Prefer sup_search_batch for 2-25 searches in one call: "
+              "{\"queries\":[{\"pattern\":\"foo\",\"path\":\"src\"}],\"workspace\":\"/abs/path\"} "
+              "(plain strings in queries[] and aliases query/cwd/patterns are accepted). "
+              "Use sup_search for 1 search: {\"pattern\":\"foo\",\"workspace\":\"/abs/path\",\"path\":\"src\",\"glob\":\"*.ts\",\"regex\":false,\"word\":false,\"context_lines\":0}. "
+              "Use sup_files to list files: {\"workspace\":\"/abs/path\",\"path\":\"src\",\"glob\":\"*.ts\"}. "
+              "Never call sup_index_status before searching: workspaces are always ready and auto-index in milliseconds on the first search.");
       send_json(make_rpc_result(*id_ptr, std::move(res)));
       continue;
     }

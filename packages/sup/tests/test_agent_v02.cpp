@@ -2589,6 +2589,62 @@ void test_agent_feedback_fixes(const fs::path& tmp_root,
     auto r7 = send_call(7, "sup_search", R"({"root":)" + json_str(wt_child.string()) + R"(,"pattern":"alpha_tok"})");
     CHECK(r7.get("result")->get("isError")->as_bool() == true);
     CHECK(r7.get("result")->get("content")->as_array()[0].get("text")->as_string().find("Unknown parameter 'root'") != std::string::npos);
+
+    // 9a-2. `query` alias for `pattern`, plain-string `queries[]`, `patterns` alias, and
+    //       unindexed `sup_index_status` ready_to_search + hint (prevents false bail-out!)
+    fs::path wt_cold = tmp_root / "fb_cold_wt";
+    fs::create_directories(wt_cold / ".git");
+    write_text(wt_cold / "cold.cpp", "int cold_alpha = 1;\nint cold_beta = 2;\n");
+
+    // Uncached sup_index_status MUST report ready_to_search=true, auto_indexes_on_first_search=true, and hint
+    auto r_cold_st = send_call(8, "sup_index_status", R"({"cwd":)" + json_str(wt_cold.string()) + "}");
+    CHECK(!r_cold_st.get("result")->get("isError")->as_bool());
+    auto p_cold_st = *splm::json::parse(r_cold_st.get("result")->get("content")->as_array()[0].get("text")->as_string());
+    CHECK(p_cold_st.get("indexed")->as_bool() == false);
+    CHECK_MSG(p_cold_st.get("ready_to_search")->as_bool() == true, "expected ready_to_search=true when unindexed");
+    CHECK(p_cold_st.get("auto_indexes_on_first_search")->as_bool() == true);
+    CHECK(p_cold_st.get("status")->as_string() == "ready_will_auto_index");
+    CHECK(p_cold_st.get("hint") != nullptr &&
+          p_cold_st.get("hint")->as_string().find("Ready to search now") != std::string::npos);
+
+    // sup_search with `query` alias instead of `pattern`
+    auto r_qry = send_call(9, "sup_search",
+                           R"({"cwd":)" + json_str(wt_cold.string()) + R"(,"query":"cold_alpha"})");
+    CHECK_MSG(!r_qry.get("result")->get("isError")->as_bool(), "sup_search rejected 'query' alias!");
+    auto p_qry = *splm::json::parse(r_qry.get("result")->get("content")->as_array()[0].get("text")->as_string());
+    CHECK(p_qry.get("total_matches")->as_int() == 1);
+
+    // Conflicting `pattern` + `query` fails loudly
+    auto r_qconf = send_call(10, "sup_search",
+                             R"({"cwd":)" + json_str(wt_cold.string()) + R"(,"pattern":"cold_alpha","query":"cold_beta"})");
+    CHECK(r_qconf.get("result")->get("isError")->as_bool() == true);
+
+    // sup_search_batch with `query` alias objects + plain string elements
+    auto r_bstr = send_call(11, "sup_search_batch",
+                            R"({"cwd":)" + json_str(wt_cold.string()) +
+                            R"(,"queries":["cold_alpha",{"query":"cold_beta"}]})");
+    CHECK_MSG(!r_bstr.get("result")->get("isError")->as_bool(), "sup_search_batch rejected string/query entries!");
+    auto p_bstr = *splm::json::parse(r_bstr.get("result")->get("content")->as_array()[0].get("text")->as_string());
+    CHECK(p_bstr.get("query_count")->as_int() == 2);
+    CHECK(p_bstr.get("results")->as_array()[0].get("total_matches")->as_int() == 1);
+    CHECK(p_bstr.get("results")->as_array()[1].get("total_matches")->as_int() == 1);
+
+    // sup_search_batch with `patterns` alias
+    auto r_bpats = send_call(12, "sup_search_batch",
+                             R"({"cwd":)" + json_str(wt_cold.string()) +
+                             R"(,"patterns":["cold_alpha","cold_beta"]})");
+    CHECK_MSG(!r_bpats.get("result")->get("isError")->as_bool(), "sup_search_batch rejected 'patterns' alias!");
+    auto p_bpats = *splm::json::parse(r_bpats.get("result")->get("content")->as_array()[0].get("text")->as_string());
+    CHECK(p_bpats.get("query_count")->as_int() == 2);
+    CHECK(p_bpats.get("results")->as_array()[0].get("total_matches")->as_int() == 1);
+    CHECK(p_bpats.get("results")->as_array()[1].get("total_matches")->as_int() == 1);
+
+    // Indexed status now reports ready_indexed
+    auto r_warm_st = send_call(13, "sup_index_status", R"({"cwd":)" + json_str(wt_cold.string()) + "}");
+    auto p_warm_st = *splm::json::parse(r_warm_st.get("result")->get("content")->as_array()[0].get("text")->as_string());
+    CHECK(p_warm_st.get("indexed")->as_bool() == true);
+    CHECK(p_warm_st.get("ready_to_search")->as_bool() == true);
+    CHECK(p_warm_st.get("status")->as_string() == "ready_indexed");
   }
 
   // 9b. CLI regex-by-default ("alpha_tok|beta_tok" works without -E), -F literal mode, and auto-regex -F tip

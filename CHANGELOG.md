@@ -2,6 +2,13 @@
 
 All notable changes to `Superior` are documented in this file.
 
+## [0.3.3] - 2026-12-28
+
+### Added
+- **Zero-friction lazy MCP schema aliases:** Accepted `query` as a first-class alias for `pattern` in `sup_search` and `sup_search_batch.queries[]`, plain string arrays in `sup_search_batch.queries` (e.g. `["foo", "bar"]`), and `patterns` as an alias for `queries`. Removed `required: ["pattern"]` / `required: ["queries"]` from MCP `inputSchema` (validated server-side) so strict client validators allow aliases on the first call.
+- **Unmistakable `sup_index_status` ready signals:** Added `ready_to_search: true`, `auto_indexes_on_first_search: true`, `status: "ready_will_auto_index" | "ready_indexed"`, and an explicit `hint` when unindexed so agents never bail out after seeing `indexed: false`.
+- **Richer eager MCP `initialize.instructions`:** Added exact one-line call shapes for `sup_search_batch`, `sup_search`, and `sup_files` (with aliases and the do-not-precheck rule) so lazy-loading MCP harnesses succeed on the first turn without reading schema files.
+
 ## [0.3.2] - 2026-12-28
 
 ### Added
