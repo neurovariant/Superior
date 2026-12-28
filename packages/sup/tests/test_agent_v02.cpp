@@ -1756,6 +1756,8 @@ void test_v030_overlay_and_grouped_json(const fs::path& tmp_root,
                   std::to_string(st4.get("overlay_deleted_files")->as_int()));
 
     // 5) Creating `.supignore` DOES trigger atomic full rebuild (rebuild_count == 2, overlay == 0/0/0)!
+    // Ensure Linux ext4 coarse directory mtime tick (~4ms) advances past previous mutation in `ows`.
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
     write_text(ows / ".supignore", "*.gen\n");
     auto s_ign = call_ok(14, "sup_search", R"({"pattern":"gen_symbol"})");
     CHECK_MSG(s_ign.get("total_matches")->as_int() == 0, ".supignore did not hide gen_symbol");
