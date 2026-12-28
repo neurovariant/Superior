@@ -2,7 +2,7 @@ class Sup < Formula
   desc "NEON/AVX2, AOT trigram, Metal GPU & layered Git code search suite"
   homepage "https://github.com/neurovariant/Superior"
   url "https://github.com/neurovariant/Superior/archive/refs/tags/v0.2.0.tar.gz"
-  sha256 "REPLACE_WITH_V0_2_0_TARBALL_SHA256"
+  sha256 "f9d952aadc5d2260c535a5d7923dd8d1d1823668b98318ce6ea4e473d97adee3"
   license "MIT"
   head "https://github.com/neurovariant/Superior.git", branch: "main"
 
