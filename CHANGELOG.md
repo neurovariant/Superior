@@ -2,6 +2,17 @@
 
 All notable changes to `Superior` are documented in this file.
 
+## [0.3.2] - 2026-12-28
+
+### Added
+- **MCP `cwd` alias & strict parameter validation:** `sup_search`, `sup_search_batch` (top-level and per-query), `sup_files`, and `sup_index_status` now accept `cwd` as a first-class alias for `workspace` (supporting multi-worktree agent flows). Unknown parameters now fail loudly with the valid parameter list instead of silently falling back to the default root.
+- **Regex-by-default CLI with `-F` / `--fixed-strings`:** `sup` CLI now matches `rg` ergonomics (`sup -n "foo|bar"` works without `-E`), while automatically keeping pure-literal patterns on the zero-overhead NEON/AVX2 SIMD path. Added `-F` / `--fixed-strings` for forced literal search and helpful `-F` hints on invalid auto-regex patterns.
+- **Zero-hit MCP regex hint:** Literal MCP searches returning 0 matches for regex-like patterns now return a `hint` suggesting `regex=true`.
+
+### Fixed
+- **Actionable `--files ""` & empty-pattern errors + clean `EPIPE` handling:** `sup --files ""` and `sup ""` now exit immediately with code 2 and clear usage hints. Fixed `FdSink` and `list_tree` so broken pipes (`| head` under `SIGPIPE`-ignored agent shells) stop all workers cleanly and exit `0` with no stderr noise.
+- **Help documentation:** Documented `-n, --line-number` and `-F, --fixed-strings` in `sup --help`.
+
 ## [0.3.1] - 2026-12-28
 
 ### Added

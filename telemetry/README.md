@@ -10,7 +10,7 @@ At most **once every 24 hours**, a detached background request sends this exact 
 {
   "schema": 1,
   "install_id": "550e8400-e29b-41d4-a716-446655440000",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "os": "macos",
   "arch": "arm64",
   "source": "cli",

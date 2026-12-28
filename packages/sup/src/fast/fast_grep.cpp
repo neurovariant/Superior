@@ -494,9 +494,21 @@ class FdSink {
  public:
   explicit FdSink(int fd) : fd_(fd) {}
 
+  bool broken_pipe() const noexcept {
+    return broken_pipe_.load(std::memory_order_acquire);
+  }
+
   void flush_buffer(std::string& buf) {
     if (buf.empty()) return;
+    if (broken_pipe_.load(std::memory_order_acquire)) {
+      buf.clear();
+      return;
+    }
     std::lock_guard<std::mutex> lk(mtx_);
+    if (broken_pipe_.load(std::memory_order_relaxed)) {
+      buf.clear();
+      return;
+    }
     write_all_locked(buf.data(), buf.size());
     has_written_ = true;
     buf.clear();
@@ -509,16 +521,30 @@ class FdSink {
 
   void flush_hunk_buffer(std::string& buf) {
     if (buf.empty()) return;
+    if (broken_pipe_.load(std::memory_order_acquire)) {
+      buf.clear();
+      return;
+    }
     std::lock_guard<std::mutex> lk(mtx_);
+    if (broken_pipe_.load(std::memory_order_relaxed)) {
+      buf.clear();
+      return;
+    }
     if (has_written_) {
       write_all_locked("--\n", 3);
     }
-    write_all_locked(buf.data(), buf.size());
-    has_written_ = true;
+    if (!broken_pipe_.load(std::memory_order_relaxed)) {
+      write_all_locked(buf.data(), buf.size());
+      has_written_ = true;
+    }
     buf.clear();
   }
 
   void flush_buffers(std::vector<std::string>& bufs) {
+    if (broken_pipe_.load(std::memory_order_acquire)) {
+      for (auto& b : bufs) b.clear();
+      return;
+    }
     std::vector<struct iovec> iovs;
     iovs.reserve(bufs.size());
     for (auto& b : bufs) {
@@ -526,12 +552,20 @@ class FdSink {
     }
     if (iovs.empty()) return;
     std::lock_guard<std::mutex> lk(mtx_);
+    if (broken_pipe_.load(std::memory_order_relaxed)) {
+      for (auto& b : bufs) b.clear();
+      return;
+    }
     size_t idx = 0;
     while (idx < iovs.size()) {
       const int cnt = static_cast<int>(std::min<size_t>(iovs.size() - idx, 512));
       ssize_t n = ::writev(fd_, iovs.data() + idx, cnt);
       if (n < 0) {
         if (errno == EINTR) continue;
+        if (errno == EPIPE) {
+          broken_pipe_.store(true, std::memory_order_release);
+          break;
+        }
         throw std::runtime_error("Output write failed");
       }
       if (n == 0) throw std::runtime_error("Short output write");
@@ -556,6 +590,10 @@ class FdSink {
       ssize_t n = ::write(fd_, p, rem);
       if (n < 0) {
         if (errno == EINTR) continue;
+        if (errno == EPIPE) {
+          broken_pipe_.store(true, std::memory_order_release);
+          return;
+        }
         throw std::runtime_error("Output write failed");
       }
       if (n == 0) throw std::runtime_error("Short output write");
@@ -567,6 +605,7 @@ class FdSink {
   int fd_;
   std::mutex mtx_;
   bool has_written_ = false;
+  std::atomic<bool> broken_pipe_{false};
 };
 
 struct LazyPath {
@@ -2402,6 +2441,18 @@ static size_t list_tree(const std::string& root_dir,
       raw_entries.reserve(128);
 
       while (true) {
+        if (fd_sink && fd_sink->broken_pipe()) {
+          if (has_local && dw.dirfd >= 0) { ::close(dw.dirfd); dw.dirfd = -1; }
+          std::lock_guard<std::mutex> lk(q_mtx);
+          if (has_local) --active_workers;
+          done = true;
+          while (!dir_q.empty()) {
+            if (dir_q.back().dirfd >= 0) ::close(dir_q.back().dirfd);
+            dir_q.pop_back();
+          }
+          q_cv.notify_all();
+          break;
+        }
         if (!has_local) {
           std::unique_lock<std::mutex> lk(q_mtx);
           if (dir_q.empty() && !done) {
@@ -2409,7 +2460,7 @@ static size_t list_tree(const std::string& root_dir,
             q_cv.wait(lk, [&] { return !dir_q.empty() || done; });
             --waiting_workers;
           }
-          if (dir_q.empty()) break;
+          if (done || dir_q.empty()) break;
           dw = std::move(dir_q.back());
           dir_q.pop_back();
           ++active_workers;
@@ -2638,7 +2689,12 @@ static size_t list_tree(const std::string& root_dir,
       if (has_local && dw.dirfd >= 0) ::close(dw.dirfd);
       wo.error = std::current_exception();
       std::lock_guard<std::mutex> lk(q_mtx);
+      if (active_workers > 0) --active_workers;
       done = true;
+      while (!dir_q.empty()) {
+        if (dir_q.back().dirfd >= 0) ::close(dir_q.back().dirfd);
+        dir_q.pop_back();
+      }
       q_cv.notify_all();
     }
   };
@@ -2688,6 +2744,13 @@ static size_t list_tree(const std::string& root_dir,
       raw_entries.reserve(128);
 
       while (true) {
+        if (fd_sink && fd_sink->broken_pipe()) {
+          std::lock_guard<std::mutex> lk(q_mtx);
+          done = true;
+          dir_q.clear();
+          q_cv.notify_all();
+          break;
+        }
         PosixListWork dw;
         {
           std::unique_lock<std::mutex> lk(q_mtx);
@@ -2696,7 +2759,7 @@ static size_t list_tree(const std::string& root_dir,
             q_cv.wait(lk, [&] { return !dir_q.empty() || done; });
             --waiting_workers;
           }
-          if (dir_q.empty()) break;
+          if (done || dir_q.empty()) break;
           dw = std::move(dir_q.back());
           dir_q.pop_back();
           ++active_workers;

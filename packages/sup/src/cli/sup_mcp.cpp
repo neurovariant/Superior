@@ -258,14 +258,68 @@ int64_t parse_strict_int_param(const Value& args, const char* name,
   return val;
 }
 
-std::optional<std::string_view> extract_optional_workspace(const Value& args) {
-  const Value* v = args.get("workspace");
-  if (!v) return std::nullopt;
-  if (!v->is_string()) {
-    throw std::invalid_argument("'workspace' must be a string");
+void validate_known_keys(const Value& obj,
+                         std::initializer_list<const char*> allowed,
+                         const char* context) {
+  if (!obj.is_object()) return;
+  for (const auto& [k, _] : obj.as_object()) {
+    if (!k.empty() && k[0] == '_') continue;  // Ignore internal client metadata (e.g. _meta)
+    bool ok = false;
+    for (const char* a : allowed) {
+      if (k == a) {
+        ok = true;
+        break;
+      }
+    }
+    if (!ok) {
+      std::string msg = std::string("Unknown parameter '") + k + "' for " + context + ". Valid parameters: ";
+      bool first = true;
+      for (const char* a : allowed) {
+        if (!first) msg += ", ";
+        msg += a;
+        first = false;
+      }
+      throw std::invalid_argument(msg);
+    }
   }
-  if (v->as_string().empty()) return std::nullopt;
-  return std::string_view(v->as_string());
+}
+
+bool pattern_looks_like_regex(std::string_view pat) noexcept {
+  if (pat.empty()) return false;
+  if (pat.find('|') != std::string_view::npos) return true;
+  if (pat.find(".*") != std::string_view::npos || pat.find(".+") != std::string_view::npos) return true;
+  for (size_t i = 0; i + 1 < pat.size(); ++i) {
+    if (pat[i] == '\\') {
+      const char next = pat[i + 1];
+      if (next == 's' || next == 'S' || next == 'd' || next == 'D' ||
+          next == 'w' || next == 'W' || next == 'b' || next == 'B') {
+        return true;
+      }
+    }
+  }
+  if (pat.front() == '^' || pat.back() == '$') return true;
+  return false;
+}
+
+std::optional<std::string_view> extract_optional_workspace(const Value& args) {
+  std::optional<std::string_view> ws;
+  std::optional<std::string_view> cwd;
+  if (const Value* v = args.get("workspace")) {
+    if (!v->is_string()) {
+      throw std::invalid_argument("'workspace' must be a string");
+    }
+    if (!v->as_string().empty()) ws = std::string_view(v->as_string());
+  }
+  if (const Value* v = args.get("cwd")) {
+    if (!v->is_string()) {
+      throw std::invalid_argument("'cwd' must be a string");
+    }
+    if (!v->as_string().empty()) cwd = std::string_view(v->as_string());
+  }
+  if (ws.has_value() && cwd.has_value() && *ws != *cwd) {
+    throw std::invalid_argument("Conflicting 'workspace' and 'cwd' parameters; specify only one");
+  }
+  return ws.has_value() ? ws : cwd;
 }
 
 Value schema_enum_prop(const char* desc, std::initializer_list<const char*> values) {
@@ -298,7 +352,10 @@ Value build_tools_list() {
     Value props = Value::object();
     props.set("workspace", schema_prop(
         "string",
-        "Optional workspace directory path. Defaults to the server root. Must stay inside allowed_roots when sandboxed."));
+        "Optional workspace directory path (alias: cwd). Defaults to the server root. Must stay inside allowed_roots when sandboxed."));
+    props.set("cwd", schema_prop(
+        "string",
+        "Alias for 'workspace'. Optional workspace directory path to search."));
     props.set("pattern", schema_prop("string", "Search pattern. Literal text by default; set regex=true or pcre=true for regex."));
     props.set("path", schema_prop("string", "Optional relative file or directory path inside the workspace."));
     props.set("paths", schema_string_array_prop("Optional list of relative file or directory paths inside the workspace."));
@@ -339,7 +396,8 @@ Value build_tools_list() {
     Value props = Value::object();
 
     Value qprops = Value::object();
-    qprops.set("workspace", schema_prop("string", "Optional workspace override for this query."));
+    qprops.set("workspace", schema_prop("string", "Optional workspace override for this query (alias: cwd)."));
+    qprops.set("cwd", schema_prop("string", "Alias for 'workspace' for this query."));
     qprops.set("pattern", schema_prop("string", "Search pattern for this query."));
     qprops.set("case_insensitive", schema_prop("boolean", "Ignore ASCII letter case (default false)."));
     qprops.set("regex", schema_prop("boolean", "Treat pattern as a regular expression (default false)."));
@@ -371,7 +429,10 @@ Value build_tools_list() {
     queries_prop.set("description", "Array of 1 to 25 search query objects.");
     props.set("workspace", schema_prop(
         "string",
-        "Optional default workspace for all queries in this batch."));
+        "Optional default workspace for all queries in this batch (alias: cwd)."));
+    props.set("cwd", schema_prop(
+        "string",
+        "Alias for 'workspace'. Optional default workspace directory for this batch."));
     props.set("queries", std::move(queries_prop));
     props.set("max_line_chars", schema_prop("integer", "Shared line truncation limit (40..2000, default 300)."));
     props.set("mode", schema_enum_prop("Shared search mode (default 'auto').", {"auto", "indexed", "live"}));
@@ -396,7 +457,10 @@ Value build_tools_list() {
     Value props = Value::object();
     props.set("workspace", schema_prop(
         "string",
-        "Optional workspace directory path. Defaults to the server root."));
+        "Optional workspace directory path (alias: cwd). Defaults to the server root."));
+    props.set("cwd", schema_prop(
+        "string",
+        "Alias for 'workspace'. Optional workspace directory path."));
     props.set("path", schema_prop("string", "Optional relative directory or file path inside the workspace."));
     props.set("glob", schema_prop("string", "Optional glob filter (prefix '!' to exclude)."));
     props.set("globs", schema_string_array_prop("Optional list of include or exclude globs."));
@@ -420,7 +484,10 @@ Value build_tools_list() {
     Value props = Value::object();
     props.set("workspace", schema_prop(
         "string",
-        "Optional workspace directory path. Defaults to the server root."));
+        "Optional workspace directory path (alias: cwd). Defaults to the server root."));
+    props.set("cwd", schema_prop(
+        "string",
+        "Alias for 'workspace'. Optional workspace directory path."));
     props.set("rebuild", schema_prop("boolean", "Force a full snapshot rebuild for the workspace (default false)."));
     schema.set("properties", std::move(props));
     t.set("inputSchema", std::move(schema));
@@ -590,7 +657,15 @@ ValidatedSearchArgs validate_search_query_args(const Value& args,
                                                int64_t default_max_results,
                                                int64_t default_max_per_file,
                                                int64_t default_max_line_chars,
-                                               const std::string& default_mode) {
+                                               const std::string& default_mode,
+                                               const char* context = "sup_search") {
+  validate_known_keys(
+      args,
+      {"workspace", "cwd", "pattern", "path", "paths", "glob", "globs",
+       "case_insensitive", "regex", "pcre", "word", "context_lines",
+       "max_results", "max_per_file", "max_line_chars", "offset",
+       "mode", "include_ignored"},
+      context);
   ValidatedSearchArgs out;
   const Value* pat_v = args.get("pattern");
   if (!pat_v || !pat_v->is_string() || pat_v->as_string().empty()) {
@@ -690,6 +765,10 @@ struct ValidatedFilesArgs {
 };
 
 ValidatedFilesArgs validate_files_args(const Value& args) {
+  validate_known_keys(
+      args,
+      {"workspace", "cwd", "path", "glob", "globs", "max_files", "include_ignored"},
+      "sup_files");
   ValidatedFilesArgs out;
   if (const Value* v = args.get("path")) {
     if (!v->is_string()) throw std::invalid_argument("'path' must be a string");
@@ -1943,6 +2022,8 @@ class WorkspaceEngine {
       } else {
         res.set("hint", "Narrow the search with path, glob, or word filters.");
       }
+    } else if (total.lines_matched == 0 && !vq.regex && !vq.pcre && pattern_looks_like_regex(vq.pattern)) {
+      res.set("hint", "No literal matches; pattern looks like a regex (pass regex=true to match as regex).");
     }
     res.set("freshness_us", freshness_us);
     res.set("elapsed_us", elapsed_us);
@@ -2141,6 +2222,7 @@ class WorkspaceManager {
   }
 
   Value handle_index_status(const Value& args) {
+    validate_known_keys(args, {"workspace", "cwd", "rebuild"}, "sup_index_status");
     bool rebuild = false;
     if (const Value* v = args.get("rebuild")) {
       if (!v->is_bool()) throw std::invalid_argument("'rebuild' must be a boolean");
@@ -2184,6 +2266,7 @@ class WorkspaceManager {
   }
 
   Value handle_search_batch(const Value& args) {
+    validate_known_keys(args, {"workspace", "cwd", "queries", "max_line_chars", "mode"}, "sup_search_batch");
     const Value* qv = args.get("queries");
     if (!qv || !qv->is_array()) {
       throw std::invalid_argument("'queries' is required and must be an array of 1..25 query objects");
@@ -2222,7 +2305,7 @@ class WorkspaceManager {
         }
         // Validate ALL query arguments BEFORE resolving workspace / touching LRU / building index!
         const ValidatedSearchArgs vq = validate_search_query_args(
-            q, /*max_results=*/20, /*max_per_file=*/5, shared_max_line_chars, shared_mode);
+            q, /*max_results=*/20, /*max_per_file=*/5, shared_max_line_chars, shared_mode, "sup_search_batch.queries[]");
         const auto query_ws_arg = extract_optional_workspace(q);
         const std::optional<std::string_view> rel_base =
             batch_ws_canon.has_value()

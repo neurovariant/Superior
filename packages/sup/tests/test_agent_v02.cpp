@@ -2504,6 +2504,134 @@ void test_opt_in_telemetry(const fs::path& tmp_root,
   }
 }
 
+// ============================================================================
+// 9. Multi-Agent Field Feedback Fixes (MCP cwd alias, CLI regex-default + -F,
+//    --files "" guard, and -n / -F documentation in --help)
+// ============================================================================
+void test_agent_feedback_fixes(const fs::path& tmp_root,
+                               const std::string& sup_bin,
+                               const std::string& sup_mcp_bin) {
+  fs::path wt_parent = tmp_root / "fb_parent_wt";
+  fs::path wt_child = tmp_root / "fb_child_wt";
+  fs::create_directories(wt_parent / ".git");
+  fs::create_directories(wt_child / ".git");
+  write_text(wt_parent / "parent.cpp",
+             "int parent_only_sym = 1;\n"
+             "int literal_pipe = 0; // alpha_tok|beta_tok\n");
+  write_text(wt_child / "child.cpp",
+             "int child_worktree_sym = 2;\n"
+             "int alpha_tok = 10;\n"
+             "int beta_tok = 20;\n");
+
+  // 9a. MCP `cwd` alias across sup_search_batch (top-level & per-query), sup_search, sup_files, sup_index_status
+  {
+    auto json_str = [](const std::string& s) { return splm::json::dump(splm::json::Value(s)); };
+    LiveMcpClient client(sup_mcp_bin, {"--allow-any", wt_parent.string()});
+    auto send_call = [&](int id, const std::string& name, const std::string& args_json) {
+      std::string req = R"({"jsonrpc":"2.0","id":)" + std::to_string(id) +
+                        R"(,"method":"tools/call","params":{"name":")" + name +
+                        R"(","arguments":)" + args_json + "}}";
+      return client.send_recv(req);
+    };
+    const std::string canon_child = splm::fast::normalize_canon_dir(wt_child.string());
+
+    // Top-level cwd in sup_search_batch must target wt_child, NOT wt_parent!
+    auto r1 = send_call(1, "sup_search_batch",
+                        R"({"cwd":)" + json_str(wt_child.string()) +
+                        R"(,"queries":[{"pattern":"child_worktree_sym"},{"pattern":"parent_only_sym"}]})");
+    CHECK(!r1.get("result")->get("isError")->as_bool());
+    auto p1 = *splm::json::parse(r1.get("result")->get("content")->as_array()[0].get("text")->as_string());
+    const auto& res1 = p1.get("results")->as_array();
+    CHECK_MSG(res1[0].get("workspace")->as_string() == canon_child, "sup_search_batch ignored top-level cwd!");
+    CHECK_MSG(res1[0].get("total_matches")->as_int() == 1, "expected child_worktree_sym match in cwd worktree");
+    CHECK_MSG(res1[1].get("total_matches")->as_int() == 0, "parent_only_sym should not match in child worktree");
+
+    // Per-query cwd override inside sup_search_batch
+    auto r2 = send_call(2, "sup_search_batch",
+                        R"({"queries":[{"pattern":"parent_only_sym"},{"cwd":)" + json_str(wt_child.string()) +
+                        R"(,"pattern":"child_worktree_sym"}]})");
+    CHECK(!r2.get("result")->get("isError")->as_bool());
+    auto p2 = *splm::json::parse(r2.get("result")->get("content")->as_array()[0].get("text")->as_string());
+    CHECK(p2.get("results")->as_array()[0].get("total_matches")->as_int() == 1);
+    CHECK(p2.get("results")->as_array()[1].get("total_matches")->as_int() == 1);
+    CHECK(p2.get("results")->as_array()[1].get("workspace")->as_string() == canon_child);
+
+    // cwd on sup_search, sup_files, and sup_index_status + regex-like 0-hit hint
+    auto r3 = send_call(3, "sup_search",
+                        R"({"cwd":)" + json_str(wt_child.string()) + R"(,"pattern":"alpha_tok|beta_tok"})");
+    CHECK(!r3.get("result")->get("isError")->as_bool());
+    auto p3 = *splm::json::parse(r3.get("result")->get("content")->as_array()[0].get("text")->as_string());
+    CHECK(p3.get("workspace")->as_string() == canon_child);
+    CHECK(p3.get("total_matches")->as_int() == 0);
+    CHECK_MSG(p3.get("hint") != nullptr && p3.get("hint")->as_string().find("regex=true") != std::string::npos,
+              "expected regex=true hint on 0-hit literal regex-like MCP search");
+
+    auto r4 = send_call(4, "sup_files", R"({"cwd":)" + json_str(wt_child.string()) + "}");
+    CHECK(!r4.get("result")->get("isError")->as_bool());
+    auto p4 = *splm::json::parse(r4.get("result")->get("content")->as_array()[0].get("text")->as_string());
+    CHECK(p4.get("workspace")->as_string() == canon_child);
+    CHECK(p4.get("total_files")->as_int() == 1);
+
+    auto r5 = send_call(5, "sup_index_status", R"({"cwd":)" + json_str(wt_child.string()) + "}");
+    CHECK(!r5.get("result")->get("isError")->as_bool());
+    auto p5 = *splm::json::parse(r5.get("result")->get("content")->as_array()[0].get("text")->as_string());
+    CHECK(p5.get("workspace")->as_string() == canon_child);
+
+    // Conflicting workspace + cwd must fail loudly
+    auto r6 = send_call(6, "sup_search",
+                        R"({"workspace":)" + json_str(wt_parent.string()) +
+                        R"(,"cwd":)" + json_str(wt_child.string()) + R"(,"pattern":"alpha_tok"})");
+    CHECK(r6.get("result")->get("isError")->as_bool() == true);
+
+    // Unknown parameter must fail loudly instead of silently being ignored
+    auto r7 = send_call(7, "sup_search", R"({"root":)" + json_str(wt_child.string()) + R"(,"pattern":"alpha_tok"})");
+    CHECK(r7.get("result")->get("isError")->as_bool() == true);
+    CHECK(r7.get("result")->get("content")->as_array()[0].get("text")->as_string().find("Unknown parameter 'root'") != std::string::npos);
+  }
+
+  // 9b. CLI regex-by-default ("alpha_tok|beta_tok" works without -E), -F literal mode, and auto-regex -F tip
+  {
+    auto r_alt = run_proc(sup_bin, {"-n", "-c", "alpha_tok|beta_tok", wt_child.string()});
+    CHECK_MSG(r_alt.exit_code == 0, "expected regex alternation to work by default without -E");
+    CHECK_MSG(r_alt.stdout_str == "2\n", "expected 2 matches for alpha_tok|beta_tok, got: " + r_alt.stdout_str);
+
+    auto r_lit_child = run_proc(sup_bin, {"-F", "-c", "alpha_tok|beta_tok", wt_child.string()});
+    CHECK(r_lit_child.exit_code == 1);
+    CHECK(r_lit_child.stdout_str == "0\n");
+
+    auto r_lit_parent = run_proc(sup_bin, {"-F", "-c", "alpha_tok|beta_tok", wt_parent.string()});
+    CHECK(r_lit_parent.exit_code == 0);
+    CHECK(r_lit_parent.stdout_str == "1\n");
+
+    auto r_bad_rx = run_proc(sup_bin, {"unclosed(", wt_child.string()});
+    CHECK(r_bad_rx.exit_code == 2);
+    CHECK(r_bad_rx.stderr_str.find("-F") != std::string::npos);
+  }
+
+  // 9c. `sup --files ""` and `sup ""` return immediate actionable exit 2 (never hang)
+  {
+    auto r_fe = run_proc(sup_bin, {"--files", ""});
+    CHECK(r_fe.exit_code == 2);
+    CHECK(r_fe.stderr_str.find("--files takes") != std::string::npos);
+
+    auto r_fg = run_proc(sup_bin, {"--files", "*.cpp"});
+    CHECK(r_fg.exit_code == 2);
+    CHECK(r_fg.stderr_str.find("-g") != std::string::npos);
+
+    auto r_ep = run_proc(sup_bin, {"", wt_child.string()});
+    CHECK(r_ep.exit_code == 2);
+    CHECK(r_ep.stderr_str.find("empty search pattern") != std::string::npos);
+  }
+
+  // 9d. `sup --help` documents `-n, --line-number` and `-F, --fixed-strings`
+  {
+    auto rh = run_proc(sup_bin, {"--help"});
+    CHECK(rh.exit_code == 0);
+    CHECK(rh.stderr_str.find("-n, --line-number") != std::string::npos);
+    CHECK(rh.stderr_str.find("-F, --fixed-strings") != std::string::npos);
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2526,6 +2654,7 @@ int main(int argc, char** argv) {
     test_v030_overlay_and_grouped_json(tmp_root, argv[2]);
     test_v030_hardening_regressions(tmp_root, argv[1], argv[2]);
     test_opt_in_telemetry(tmp_root, argv[1], argv[2]);
+    test_agent_feedback_fixes(tmp_root, argv[1], argv[2]);
   } catch (const std::exception& e) {
     ++g_failures;
     std::fprintf(stderr, "UNCAUGHT EXCEPTION: %s\n", e.what());

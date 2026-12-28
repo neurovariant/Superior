@@ -12,6 +12,7 @@
 #include "splm/fast/mini_json.hpp"
 #include "splm/fast/path_filter.hpp"
 #include "splm/fast/telemetry.hpp"
+#include "../fast/fast_regex.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -169,6 +170,10 @@ std::string derive_indexed_strip_root(const std::string& index_path) {
   return prefix;
 }
 
+bool has_regex_metachar(std::string_view pat) noexcept {
+  return pat.find_first_of("\\.^$*+?()[]{}|") != std::string_view::npos;
+}
+
 void usage(const char* argv0) {
   std::fprintf(
       stderr,
@@ -184,7 +189,9 @@ void usage(const char* argv0) {
       "Flags:\n"
       "  -i, --ignore-case          Case-insensitive search\n"
       "  -w, --word-regexp          Whole-word boundary matching\n"
-      "  -E, --regex / -P, --pcre2  Regular expression / PCRE2 pattern\n"
+      "  -F, --fixed-strings        Treat pattern as a literal string (disable regex)\n"
+      "  -E, --regex / -P, --pcre2  Regular expression (default) / PCRE2 pattern\n"
+      "  -n, --line-number          Show 1-based line numbers (enabled by default)\n"
       "  -g, --glob <glob>          Include/exclude glob (repeatable, '!' excludes)\n"
       "  -C/-A/-B <N>               Show N context lines (around / after / before)\n"
       "  -c, --count [--per-file]   Print match count (or sorted path:count per file)\n"
@@ -649,6 +656,7 @@ int main(int argc, char** argv) try {
   bool check_all_algos = false;
   bool per_file = false;
   bool json_mode = false;
+  bool fixed_strings = false;
   bool max_matches_set = false;
   bool max_line_chars_set = false;
   int micro_iters = 200;
@@ -671,8 +679,9 @@ int main(int argc, char** argv) try {
       else if (a == "--iters") micro_iters = parse_nonneg_int(require_arg(i, argc, argv, "--iters"), "--iters");
       else if (a == "--per-file") per_file = true;
       else if (a == "--json") json_mode = true;
-      else if (a == "--regex") opts.regex = true;
-      else if (a == "--pcre2") { opts.regex = true; opts.pcre = true; }
+      else if (a == "--fixed-strings") { fixed_strings = true; opts.regex = false; opts.pcre = false; }
+      else if (a == "--regex") { fixed_strings = false; opts.regex = true; }
+      else if (a == "--pcre2") { fixed_strings = false; opts.regex = true; opts.pcre = true; }
       else if (a == "--ignore-case") opts.case_insensitive = true;
       else if (a == "--word-regexp") opts.word_regexp = true;
       else if (a == "--count") opts.count_only = true;
@@ -745,8 +754,9 @@ int main(int argc, char** argv) try {
           return require_arg(i, argc, argv, flag);
         };
         switch (ch) {
-          case 'E': opts.regex = true; break;
-          case 'P': opts.regex = true; opts.pcre = true; break;
+          case 'F': fixed_strings = true; opts.regex = false; opts.pcre = false; break;
+          case 'E': fixed_strings = false; opts.regex = true; break;
+          case 'P': fixed_strings = false; opts.regex = true; opts.pcre = true; break;
           case 'i': opts.case_insensitive = true; break;
           case 'w': opts.word_regexp = true; break;
           case 'c': opts.count_only = true; break;
@@ -811,9 +821,21 @@ int main(int argc, char** argv) try {
     }
     std::vector<std::string> paths = pos.empty() ? std::vector<std::string>{"."} : pos;
     for (const auto& p : paths) {
+      if (p.empty()) {
+        std::fprintf(stderr,
+                     "sup: --files takes directory or file paths, not a search pattern (got empty path \"\").\n"
+                     "Use 'sup --files [path...]' to list files, or '-g <glob>' to filter filenames.\n");
+        return 2;
+      }
       std::error_code ec;
       if (!std::filesystem::exists(p, ec)) {
-        std::fprintf(stderr, "sup: %s: No such file or directory\n", p.c_str());
+        if (p.find_first_of("*?|[") != std::string::npos) {
+          std::fprintf(stderr,
+                       "sup: %s: No such file or directory (note: --files takes paths, not patterns; use -g '%s')\n",
+                       p.c_str(), p.c_str());
+        } else {
+          std::fprintf(stderr, "sup: %s: No such file or directory\n", p.c_str());
+        }
         return 2;
       }
     }
@@ -858,6 +880,15 @@ int main(int argc, char** argv) try {
       throw std::invalid_argument("--batch-count requires a path or index and one or more patterns");
     }
     const bool is_idx = !opts.index_path.empty();
+    const size_t pat_start = is_idx ? 0u : 1u;
+    if (!fixed_strings && !opts.pcre) {
+      for (size_t pi = pat_start; pi < pos.size(); ++pi) {
+        if (has_regex_metachar(pos[pi])) {
+          opts.regex = true;
+          break;
+        }
+      }
+    }
     if (!is_idx) {
       std::error_code ec;
       if (!std::filesystem::exists(pos.front(), ec)) {
@@ -893,6 +924,33 @@ int main(int argc, char** argv) try {
   }
 
   const std::string pattern = pos[0];
+  if (pattern.empty()) {
+    std::fprintf(stderr,
+                 "sup: empty search pattern (use -E '.*' to match all lines, or 'sup --files' to list files)\n");
+    return 2;
+  }
+  // Ergonomics: regex-by-default like ripgrep, while keeping pure-literal patterns
+  // on the zero-overhead NEON/AVX2 SIMD literal path unless -E/-P is explicitly forced.
+  bool auto_regex = false;
+  if (!fixed_strings && !opts.pcre) {
+    if (has_regex_metachar(pattern)) {
+      if (!opts.regex) auto_regex = true;
+      opts.regex = true;
+    } else if (opts.regex) {
+      // Pattern has no regex metacharacters; literal SIMD produces identical results faster.
+      opts.regex = false;
+    }
+  }
+  if (auto_regex) {
+    // Validate regex upfront so malformed literal-intended patterns (like "foo(") give a clear -F hint.
+    try {
+      splm::fast::detail::Regex rx_check(pattern, opts.case_insensitive, false);
+      (void)rx_check;
+    } catch (const std::exception& e) {
+      std::fprintf(stderr, "sup: %s (tip: pass -F / --fixed-strings for literal search)\n", e.what());
+      return 2;
+    }
+  }
   std::vector<std::string> paths;
   if (opts.index_path.empty()) {
     if (pos.size() >= 2) {

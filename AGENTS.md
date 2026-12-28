@@ -71,11 +71,11 @@ opencode mcp add --global superior -- sup mcp --allow-any
 
 | Situation | Tool to call | Why |
 |---|---|---|
-| Search for 2 to 25 symbols, callers, or strings | `sup_search_batch` | Runs all queries in one round-trip against warm snapshots. Saves agent turns. |
-| Search for 1 pattern in a repository | `sup_search` | Returns grouped-by-file JSON (`files: [{path, count, matches}]`) and `top_files`. |
+| Search for 2 to 25 symbols, callers, or strings | `sup_search_batch` | Runs all queries in one round-trip against warm snapshots. Pass `workspace` (or `cwd`) to target another worktree or repo. |
+| Search for 1 pattern in a repository | `sup_search` | Returns grouped-by-file JSON (`files: [{path, count, matches}]`) and `top_files`. Pass `workspace` (or `cwd`) to switch repos. |
 | List or find files by directory or glob | `sup_files` | Faster than shell `find` or `ls` and applies all ignore files automatically. |
 | Inspect index state, `allowed_roots`, or force rebuild | `sup_index_status` | Read-only unless `rebuild: true`. Never call this before normal searches. |
-| Shell search when MCP is not connected | `sup --json ...` or `sup -c --per-file ...` | Ignore-aware NEON or AVX2 search with `--max-matches` and `--max-line-chars` caps. |
+| Shell search when MCP is not connected | `sup --json ...` or `sup -n "a\|b" ...` | Regex-by-default (use `-F` for literal), ignore-aware, with `--max-matches` and `--max-line-chars` caps. |
 
 ## 4. Rules that avoid wasted turns
 

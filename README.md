@@ -122,9 +122,15 @@ opencode mcp add --global superior -- sup mcp --allow-any
 
 ## Use the `sup` CLI
 
+`sup` treats patterns as regular expressions by default (like `rg`), while automatically running pure literal strings on the SIMD fast path. Pass `-F` (`--fixed-strings`) to disable regex parsing.
+
 ```sh
 # Search a directory (applies gitignore rules automatically)
 sup "BlobStore" packages/sup
+sup -n "BlobStore|LayerStore" packages/sup
+
+# Search a literal string containing regex metacharacters
+sup -F "foo(bar)" packages/sup
 
 # Count matches per file across multiple paths
 sup -c --per-file "BlobStore" packages/sup/src packages/sup/include
