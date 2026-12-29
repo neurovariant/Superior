@@ -50,11 +50,15 @@ jobs:
         env:
           SUP_TELEMETRY_ENDPOINT: ${{ vars.SUP_TELEMETRY_ENDPOINT }}
         run: |
+          extra_cmake_args=""
+          if [ -n "${SUP_TELEMETRY_ENDPOINT}" ]; then
+            extra_cmake_args="-DSUP_TELEMETRY_ENDPOINT=${SUP_TELEMETRY_ENDPOINT}"
+          fi
           cmake -S . -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_CXX_COMPILER=${{ matrix.cxx }} \
             -DSUP_BUILD_DAEMON=OFF \
-            -DSUP_TELEMETRY_ENDPOINT="${SUP_TELEMETRY_ENDPOINT}"
+            ${extra_cmake_args}
           cmake --build build --target sup sup-mcp sup_agent_tests -j4
           ctest --test-dir build -R '^sup_agent_tests$' --output-on-failure
           cmake --install build --prefix stage

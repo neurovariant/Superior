@@ -17,6 +17,9 @@ class Sup < Formula
   depends_on "re2"
   depends_on "zstd"
 
+  # Optional HTTPS collector URL for opt-in telemetry (leave blank to inherit CMakeLists.txt default).
+  TELEMETRY_ENDPOINT = "".freeze
+
   def install
     args = std_cmake_args + [
       "-DCMAKE_BUILD_TYPE=Release",
@@ -24,6 +27,7 @@ class Sup < Formula
       "-DSUP_JSON_INCLUDE_DIR=#{Formula["nlohmann-json"].opt_include}",
       "-DSUP_DOCTEST_INCLUDE_DIR=#{Formula["doctest"].opt_include}",
     ]
+    args << "-DSUP_TELEMETRY_ENDPOINT=#{TELEMETRY_ENDPOINT}" unless TELEMETRY_ENDPOINT.empty?
     system "cmake", "-S", ".", "-B", "build", *args
     targets = %w[sup sup-mcp supd]
     system "cmake", "--build", "build", "--target", *targets

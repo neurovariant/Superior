@@ -67,10 +67,10 @@ Environment overrides always win:
    wrangler secret put STATS_TOKEN
    wrangler deploy
    ```
-4. Bake the deployed URL (`https://sup-telemetry.<subdomain>.workers.dev/v1/ping`) into releases via CMake:
-   ```bash
-   cmake -S . -B build -DSUP_TELEMETRY_ENDPOINT="https://sup-telemetry.<subdomain>.workers.dev/v1/ping"
-   ```
+4. Bake the deployed URL (`https://sup-telemetry.<subdomain>.workers.dev/v1/ping`) into all distribution channels:
+   - **Single source of truth (recommended for new releases):** Set `SUP_TELEMETRY_ENDPOINT` in `CMakeLists.txt` so GitHub Release tarballs, Homebrew, Docker, and source builds all inherit it automatically.
+   - **Homebrew formula override (also needed if backporting to an existing release without cutting a new tag):** Set `TELEMETRY_ENDPOINT` in `packaging/homebrew/sup.rb` and `neurovariant/homebrew-sup`'s `Formula/sup.rb`, which passes `-DSUP_TELEMETRY_ENDPOINT=...` to CMake.
+   - **GitHub Releases override (optional):** Set repository variable `SUP_TELEMETRY_ENDPOINT` or pass `-DSUP_TELEMETRY_ENDPOINT="..."` to CMake directly.
 5. Read your live metrics anytime:
    ```bash
    curl -H "Authorization: Bearer $STATS_TOKEN" \
