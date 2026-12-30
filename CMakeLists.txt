@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(Superior VERSION 0.3.3 LANGUAGES C CXX)
+project(Superior VERSION 0.4.0 LANGUAGES C CXX)
 
 option(SUP_BUILD_BENCHMARKS "Build optional benchmark binaries (sup-metal on macOS)" OFF)
 option(SUP_BUILD_DAEMON "Build supd multi-version layered HTTP daemon and tests" ON)

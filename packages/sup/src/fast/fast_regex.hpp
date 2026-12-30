@@ -56,7 +56,12 @@ class Regex {
   Regex(std::string_view pattern, bool insensitive, bool pcre = false);
   const TrigramQuery& query() const { return query_; }
   const std::vector<std::string>& anchors() const { return anchors_; }
-  bool needs_line_start() const { return !exact_ && !prefix_; }
+  const std::vector<std::string>& required_literals() const { return required_literals_; }
+  bool is_case_insensitive() const { return insensitive_; }
+  bool needs_line_start() const {
+    return !exact_ && !(prefix_ && anchors_.size() == 1 && anchors_.front() == prefix_lit_ &&
+                        required_literals_.size() <= 1 && !anchored_begin_);
+  }
   bool exceeded_limit() const { return exhausted_.load(std::memory_order_relaxed); }
   bool matches(const uint8_t* begin, const uint8_t* end, const uint8_t* hit, Scratch& scratch) const;
 
@@ -111,6 +116,8 @@ class Regex {
   uint32_t emit(State state);
   uint32_t compile(const Node& node, uint32_t next);
   bool simulate(const uint8_t* begin, const uint8_t* end, const uint8_t* pos, Scratch& scratch) const;
+  bool simulate_anchored(const uint8_t* begin, const uint8_t* end, const uint8_t* pos,
+                         uint32_t entry_pc, Scratch& scratch) const;
 
   uint32_t emit_pcre(PcreInst inst);
   uint32_t add_lit(std::string_view sv);
@@ -131,7 +138,10 @@ class Regex {
   bool insensitive_;
   TrigramQuery query_;
   std::vector<std::string> anchors_;
+  std::vector<std::string> required_literals_;
   bool exact_ = false;
+  bool anchored_begin_ = false;
+  std::string prefix_lit_;
   size_t prefix_ = 0;
   uint32_t after_prefix_ = 0;
   int delimiter_ = -1;

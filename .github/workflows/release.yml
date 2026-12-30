@@ -10,55 +10,287 @@ on:
         description: 'Optional tag name to create/update a draft release (leave blank to build artifacts only)'
         required: false
         default: ''
+      publish_npm:
+        description: 'Also publish @neurovariant/sup npm packages (requires tag + NPM_TOKEN or OIDC Trusted Publishing)'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
-  build:
+  build-linux:
     name: Build CLI (${{ matrix.target }})
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-22.04
+          - os: ubuntu-24.04
             target: linux-x86_64
-            cxx: g++-12
+            expected_arch: x86_64
+            expected_elf_machine: Advanced Micro Devices X86-64
           - os: ubuntu-24.04-arm
             target: linux-arm64
-            cxx: g++
-          - os: macos-latest
-            target: macos-arm64
-            cxx: clang++
+            expected_arch: aarch64
+            expected_elf_machine: AArch64
     runs-on: ${{ matrix.os }}
+    container:
+      image: ubuntu:22.04
+    steps:
+      - name: Install Linux CLI build tools
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates \
+            git \
+            gcc-12 \
+            g++-12 \
+            libc6-dev \
+            cmake \
+            ninja-build \
+            binutils
+
+      - name: Verify Ubuntu 22.04 build container environment
+        env:
+          EXPECTED_ARCH: ${{ matrix.expected_arch }}
+        run: |
+          grep -E '^(PRETTY_NAME|VERSION_ID)=' /etc/os-release
+          grep -qx 'VERSION_ID="22.04"' /etc/os-release
+          actual_arch="$(uname -m)"
+          echo "Host arch: ${actual_arch} (expected: ${EXPECTED_ARCH})"
+          test "${actual_arch}" = "${EXPECTED_ARCH}"
+          ldd --version | head -n 1
+          g++-12 --version | head -n 1
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag != '' && inputs.tag || github.sha }}
+
+      - name: Configure and build portable CLI targets
+        env:
+          SUP_TELEMETRY_ENDPOINT: ${{ vars.SUP_TELEMETRY_ENDPOINT }}
+        run: |
+          extra_cmake_args=()
+          if [ -n "${SUP_TELEMETRY_ENDPOINT}" ]; then
+            extra_cmake_args+=("-DSUP_TELEMETRY_ENDPOINT=${SUP_TELEMETRY_ENDPOINT}")
+          fi
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=gcc-12 \
+            -DCMAKE_CXX_COMPILER=g++-12 \
+            -DSUP_BUILD_DAEMON=OFF \
+            "${extra_cmake_args[@]}"
+          cmake --build build --target sup sup-mcp sup_agent_tests -j4
+          ctest --test-dir build -R '^sup_agent_tests$' --output-on-failure
+          cmake --install build --prefix stage
+
+      - name: Smoke test portable CLI binaries
+        run: |
+          ./stage/bin/sup --version
+          ./stage/bin/sup --help
+          ./stage/bin/sup mcp --version
+          ./stage/bin/sup mcp --help
+          ./stage/bin/sup -c "BlobStore" packages/sup
+          ./stage/bin/sup index packages/sup /tmp/smoke.idx
+          ./stage/bin/sup -c -I /tmp/smoke.idx "BlobStore"
+          # Verify graceful hint when supd is not bundled in portable CLI tarball
+          set +e
+          msg="$(./stage/bin/sup serve --version 2>&1)"
+          rc=$?
+          set -e
+          echo "$msg"
+          test "$rc" -eq 127
+          echo "$msg" | grep -q "Docker, Homebrew, or source"
+
+      - name: Verify release tag matches binary version
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.tag != ''
+        env:
+          RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.tag }}
+        run: |
+          expected_ver="${RELEASE_TAG#v}"
+          sup_ver="$(./stage/bin/sup --version)"
+          mcp_ver="$(./stage/bin/sup mcp --version)"
+          echo "Tag: ${RELEASE_TAG} | sup: ${sup_ver} | sup-mcp: ${mcp_ver}"
+          test "${sup_ver}" = "sup ${expected_ver}"
+          test "${mcp_ver}" = "sup-mcp ${expected_ver}"
+
+      - name: Verify ELF architecture, shared libraries, and GLIBC/GLIBCXX ceilings
+        env:
+          EXPECTED_ELF_MACHINE: ${{ matrix.expected_elf_machine }}
+          MAX_GLIBC: '2.35'
+          MAX_GLIBCXX: '3.4.30'
+          MAX_CXXABI: '1.3.13'
+        run: |
+          set -euo pipefail
+          for bin in sup sup-mcp; do
+            bin_path="./stage/bin/${bin}"
+            echo "=== ELF header & dynamic deps (${bin}) ==="
+            elf_hdr="$(readelf -h "${bin_path}")"
+            printf '%s\n' "${elf_hdr}" | grep -E 'Class:|Machine:'
+            elf_class="$(printf '%s\n' "${elf_hdr}" | awk -F':[ \t]+' '/^[ \t]*Class:/ {print $2; exit}')"
+            if [ "${elf_class}" != "ELF64" ]; then
+              echo "ERROR: ${bin} ELF class mismatch: got '${elf_class}', expected 'ELF64'" >&2
+              exit 1
+            fi
+            elf_machine="$(printf '%s\n' "${elf_hdr}" | awk -F':[ \t]+' '/^[ \t]*Machine:/ {print $2; exit}')"
+            if [ "${elf_machine}" != "${EXPECTED_ELF_MACHINE}" ]; then
+              echo "ERROR: ${bin} ELF machine mismatch: got '${elf_machine}', expected '${EXPECTED_ELF_MACHINE}'" >&2
+              exit 1
+            fi
+
+            ldd_out="$(ldd "${bin_path}")"
+            printf '%s\n' "${ldd_out}"
+            if printf '%s\n' "${ldd_out}" | grep -q "not found"; then
+              echo "ERROR: ${bin} has unresolved shared library dependencies!" >&2
+              exit 1
+            fi
+            if printf '%s\n' "${ldd_out}" | grep -qE "libgit2|libzstd|libre2|libabsl"; then
+              echo "ERROR: ${bin} links daemon dependency!" >&2
+              exit 1
+            fi
+
+            echo "=== ELF symbol versions (${bin}) ==="
+            ver_out="$(readelf --version-info --wide "${bin_path}")"
+            printf '%s\n' "${ver_out}" | awk \
+              -v bin="${bin}" \
+              -v max_glibc_allowed="${MAX_GLIBC}" \
+              -v max_glibcxx_allowed="${MAX_GLIBCXX}" \
+              -v max_cxxabi_allowed="${MAX_CXXABI}" '
+              function ver_gt(a, b,    pa, pb, na, nb, n, i, va, vb) {
+                na = split(a, pa, ".")
+                nb = split(b, pb, ".")
+                n = (na > nb ? na : nb)
+                for (i = 1; i <= n; i++) {
+                  va = (i <= na ? pa[i] + 0 : 0)
+                  vb = (i <= nb ? pb[i] + 0 : 0)
+                  if (va > vb) return 1
+                  if (va < vb) return 0
+                }
+                return 0
+              }
+              /^Version needs section/ { in_verneed = 1; seen_verneed = 1; next }
+              in_verneed && /^[ \t]*$/ { in_verneed = 0; next }
+              in_verneed && /^Version / { in_verneed = 0; next }
+              in_verneed && /File:[ \t]+libstdc\+\+\.so\./ { seen_libstdcxx = 1 }
+              in_verneed && /Name:[ \t]+/ {
+                line = $0
+                sub(/^.*Name:[ \t]+/, "", line)
+                sub(/[ \t].*$/, "", line)
+                tag = line
+                if (tag ~ /^GLIBC_/) {
+                  ver = substr(tag, 7)
+                  if (ver !~ /^[0-9]+(\.[0-9]+)*$/) {
+                    printf "ERROR: %s requires non-release GLIBC symbol version: %s\n", bin, tag > "/dev/stderr"
+                    failed = 1
+                  } else {
+                    glibc_count++
+                    if (max_glibc == "" || ver_gt(ver, max_glibc)) max_glibc = ver
+                    if (ver_gt(ver, max_glibc_allowed)) {
+                      printf "ERROR: %s requires %s > allowed GLIBC_%s\n", bin, tag, max_glibc_allowed > "/dev/stderr"
+                      failed = 1
+                    }
+                  }
+                } else if (tag ~ /^GLIBCXX_/) {
+                  ver = substr(tag, 9)
+                  if (ver !~ /^[0-9]+(\.[0-9]+)*$/) {
+                    printf "ERROR: %s requires non-release GLIBCXX symbol version: %s\n", bin, tag > "/dev/stderr"
+                    failed = 1
+                  } else {
+                    glibcxx_count++
+                    if (max_glibcxx == "" || ver_gt(ver, max_glibcxx)) max_glibcxx = ver
+                    if (ver_gt(ver, max_glibcxx_allowed)) {
+                      printf "ERROR: %s requires %s > allowed GLIBCXX_%s\n", bin, tag, max_glibcxx_allowed > "/dev/stderr"
+                      failed = 1
+                    }
+                  }
+                } else if (tag ~ /^CXXABI_/) {
+                  ver = substr(tag, 8)
+                  if (ver !~ /^[0-9]+(\.[0-9]+)*$/) {
+                    printf "ERROR: %s requires non-release CXXABI symbol version: %s\n", bin, tag > "/dev/stderr"
+                    failed = 1
+                  } else {
+                    cxxabi_count++
+                    if (max_cxxabi == "" || ver_gt(ver, max_cxxabi)) max_cxxabi = ver
+                    if (ver_gt(ver, max_cxxabi_allowed)) {
+                      printf "ERROR: %s requires %s > allowed CXXABI_%s\n", bin, tag, max_cxxabi_allowed > "/dev/stderr"
+                      failed = 1
+                    }
+                  }
+                }
+              }
+              END {
+                if (!seen_verneed) {
+                  printf "ERROR: %s missing .gnu.version_r section in readelf output\n", bin > "/dev/stderr"
+                  exit 1
+                }
+                if (failed) {
+                  printf "ELF version check FAILED (%s): max GLIBC=%s (<= %s), max GLIBCXX=%s (<= %s), max CXXABI=%s (<= %s)\n", \
+                    bin, (max_glibc == "" ? "none" : max_glibc), max_glibc_allowed, \
+                    (max_glibcxx == "" ? "none" : max_glibcxx), max_glibcxx_allowed, \
+                    (max_cxxabi == "" ? "none" : max_cxxabi), max_cxxabi_allowed > "/dev/stderr"
+                  exit 1
+                }
+                if (glibc_count == 0) {
+                  printf "ERROR: %s missing GLIBC entries in .gnu.version_r\n", bin > "/dev/stderr"
+                  exit 1
+                }
+                if (seen_libstdcxx && glibcxx_count == 0) {
+                  printf "ERROR: %s links libstdc++ but no GLIBCXX entries were parsed from .gnu.version_r\n", bin > "/dev/stderr"
+                  exit 1
+                }
+                printf "ELF version check OK (%s): max GLIBC=%s (<= %s), max GLIBCXX=%s (<= %s), max CXXABI=%s (<= %s)\n", \
+                  bin, max_glibc, max_glibc_allowed, \
+                  (max_glibcxx == "" ? "none" : max_glibcxx), max_glibcxx_allowed, \
+                  (max_cxxabi == "" ? "none" : max_cxxabi), max_cxxabi_allowed
+              }
+            '
+          done
+
+      - name: Package portable CLI archive
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          pkg_dir="dist/sup-${TARGET}"
+          mkdir -p "${pkg_dir}"
+          cp stage/bin/sup stage/bin/sup-mcp "${pkg_dir}/"
+          cp LICENSE README.md "${pkg_dir}/"
+          tar -C dist -czf "dist/sup-${TARGET}.tar.gz" "sup-${TARGET}"
+          ls -lh "dist/sup-${TARGET}.tar.gz"
+
+      - name: Upload target archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: sup-${{ matrix.target }}
+          path: dist/sup-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+
+  build-macos:
+    name: Build CLI (macos-arm64)
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.tag != '' && inputs.tag || github.sha }}
 
-      - name: Install Linux CLI build tools
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y ${{ matrix.cxx }} cmake ninja-build
-
       - name: Install macOS CLI build tools
-        if: runner.os == 'macOS'
         run: brew install ninja
 
       - name: Configure and build portable CLI targets
         env:
           SUP_TELEMETRY_ENDPOINT: ${{ vars.SUP_TELEMETRY_ENDPOINT }}
         run: |
-          extra_cmake_args=""
+          extra_cmake_args=()
           if [ -n "${SUP_TELEMETRY_ENDPOINT}" ]; then
-            extra_cmake_args="-DSUP_TELEMETRY_ENDPOINT=${SUP_TELEMETRY_ENDPOINT}"
+            extra_cmake_args+=("-DSUP_TELEMETRY_ENDPOINT=${SUP_TELEMETRY_ENDPOINT}")
           fi
           cmake -S . -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_CXX_COMPILER=${{ matrix.cxx }} \
+            -DCMAKE_CXX_COMPILER=clang++ \
             -DSUP_BUILD_DAEMON=OFF \
-            ${extra_cmake_args}
+            "${extra_cmake_args[@]}"
           cmake --build build --target sup sup-mcp sup_agent_tests -j4
           ctest --test-dir build -R '^sup_agent_tests$' --output-on-failure
           cmake --install build --prefix stage
@@ -95,47 +327,34 @@ jobs:
 
       - name: Verify zero third-party shared library dependencies
         run: |
-          if [ "$(uname -s)" = "Darwin" ]; then
-            for bin in sup sup-mcp; do
-              echo "=== otool -L ${bin} ==="
-              otool -L "./stage/bin/${bin}"
-              if otool -L "./stage/bin/${bin}" | grep -q "/opt/homebrew\|/usr/local"; then
-                echo "ERROR: ${bin} links non-system library!"
-                exit 1
-              fi
-            done
-          else
-            for bin in sup sup-mcp; do
-              echo "=== ldd ${bin} ==="
-              ldd "./stage/bin/${bin}"
-              if ldd "./stage/bin/${bin}" | grep -qE "libgit2|libzstd|libre2|libabsl"; then
-                echo "ERROR: ${bin} links daemon dependency!"
-                exit 1
-              fi
-            done
-          fi
+          for bin in sup sup-mcp; do
+            echo "=== otool -L ${bin} ==="
+            otool -L "./stage/bin/${bin}"
+            if otool -L "./stage/bin/${bin}" | grep -q "/opt/homebrew\|/usr/local"; then
+              echo "ERROR: ${bin} links non-system library!"
+              exit 1
+            fi
+          done
 
       - name: Package portable CLI archive
-        env:
-          TARGET: ${{ matrix.target }}
         run: |
-          pkg_dir="dist/sup-${TARGET}"
+          pkg_dir="dist/sup-macos-arm64"
           mkdir -p "${pkg_dir}"
           cp stage/bin/sup stage/bin/sup-mcp "${pkg_dir}/"
           cp LICENSE README.md "${pkg_dir}/"
-          tar -C dist -czf "dist/sup-${TARGET}.tar.gz" "sup-${TARGET}"
-          ls -lh "dist/sup-${TARGET}.tar.gz"
+          tar -C dist -czf "dist/sup-macos-arm64.tar.gz" "sup-macos-arm64"
+          ls -lh "dist/sup-macos-arm64.tar.gz"
 
       - name: Upload target archive
         uses: actions/upload-artifact@v4
         with:
-          name: sup-${{ matrix.target }}
-          path: dist/sup-${{ matrix.target }}.tar.gz
+          name: sup-macos-arm64
+          path: dist/sup-macos-arm64.tar.gz
           if-no-files-found: error
 
   release:
     name: Publish GitHub Release
-    needs: build
+    needs: [build-linux, build-macos]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -155,6 +374,9 @@ jobs:
         env:
           RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.tag }}
         run: |
+          for target in linux-x86_64 linux-arm64 macos-arm64; do
+            test -f "release-assets/sup-${target}.tar.gz"
+          done
           src_tag="${RELEASE_TAG:-snapshot}"
           src_ver="${src_tag#v}"
           git archive --format=tar.gz \
@@ -187,3 +409,88 @@ jobs:
             release-assets/superior-*-src.tar.gz
             release-assets/SHA256SUMS
             release-assets/install.sh
+
+  publish-npm:
+    name: Pack and publish npm packages
+    needs: release
+    if: >-
+      (startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-'))
+      || (github.event_name == 'workflow_dispatch' && inputs.publish_npm && inputs.tag != '')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag != '' && inputs.tag || github.sha }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          registry-url: 'https://registry.npmjs.org'
+
+      - name: Run npm packaging tests
+        run: node --test packaging/npm/test/*.test.cjs
+
+      - name: Download release bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: superior-release-bundle
+          path: release-assets
+
+      - name: Pack @neurovariant/sup tarballs
+        env:
+          RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.tag }}
+        run: |
+          ver="${RELEASE_TAG#v}"
+          node packaging/npm/build.cjs "${ver}" --assets-dir release-assets --out-dir npm-dist
+          ls -lh npm-dist
+
+      - name: Upload npm tarballs artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: superior-npm-packages
+          path: npm-dist/*.tgz
+          if-no-files-found: error
+
+      - name: Publish @neurovariant/sup packages to npm
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          NPM_TRUSTED_PUBLISHING: ${{ vars.NPM_TRUSTED_PUBLISHING }}
+          EXPLICIT_PUBLISH: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_npm }}
+          RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.tag }}
+        run: |
+          set -euo pipefail
+          ver="${RELEASE_TAG#v}"
+          if [ -z "${NODE_AUTH_TOKEN}" ] && [ "${NPM_TRUSTED_PUBLISHING}" != "true" ]; then
+            msg="Skipping npm publish for @neurovariant/sup@${ver}: neither secrets.NPM_TOKEN nor vars.NPM_TRUSTED_PUBLISHING=true is configured. Verified tarballs are uploaded in the superior-npm-packages workflow artifact."
+            echo "::notice::${msg}"
+            printf '%s\n' "${msg}" >> "${GITHUB_STEP_SUMMARY}"
+            if [ "${EXPLICIT_PUBLISH}" = "true" ]; then
+              echo "ERROR: publish_npm=true was requested without npm credentials configured." >&2
+              exit 1
+            fi
+            exit 0
+          fi
+
+          publish_flags=(--access public)
+          if [ -z "${NODE_AUTH_TOKEN}" ] && [ "${NPM_TRUSTED_PUBLISHING}" = "true" ]; then
+            publish_flags+=(--provenance)
+          fi
+
+          for spec in \
+            "@neurovariant/sup-linux-x64:neurovariant-sup-linux-x64-${ver}.tgz" \
+            "@neurovariant/sup-linux-arm64:neurovariant-sup-linux-arm64-${ver}.tgz" \
+            "@neurovariant/sup-darwin-arm64:neurovariant-sup-darwin-arm64-${ver}.tgz" \
+            "@neurovariant/sup:neurovariant-sup-${ver}.tgz"
+          do
+            pkg="${spec%%:*}"
+            tgz="npm-dist/${spec#*:}"
+            if npm view "${pkg}@${ver}" version >/dev/null 2>&1; then
+              echo "Already published: ${pkg}@${ver} (skipping)"
+            else
+              echo "Publishing ${pkg}@${ver} from ${tgz}"
+              npm publish "${tgz}" "${publish_flags[@]}"
+            fi
+          done

@@ -460,8 +460,32 @@ inline size_t count_newlines_fast(const uint8_t* p, size_t len) noexcept {
 }
 
 inline bool is_binary_prefix(const uint8_t* buf, size_t len) noexcept {
-  const size_t check = std::min<size_t>(len, 4096);
+  const size_t check = std::min<size_t>(len, 65536);
   return std::memchr(buf, 0, check) != nullptr;
+}
+
+inline bool has_non_ascii_byte(std::string_view s) noexcept {
+  for (unsigned char c : s) {
+    if (c >= 128) return true;
+  }
+  return false;
+}
+
+inline std::string escape_literal_as_regex(std::string_view s) {
+  std::string out;
+  out.reserve(s.size() + 8);
+  for (char ch : s) {
+    switch (ch) {
+      case '\\': case '.': case '^': case '$': case '*': case '+': case '?':
+      case '(': case ')': case '[': case ']': case '{': case '}': case '|':
+        out.push_back('\\');
+        break;
+      default:
+        break;
+    }
+    out.push_back(ch);
+  }
+  return out;
 }
 
 inline bool is_word_byte(uint8_t c) noexcept {
@@ -843,11 +867,13 @@ struct SearchPattern {
 
   SearchPattern(const std::string& pattern, const GrepOptions& opts)
       : bytes(reinterpret_cast<const uint8_t*>(pattern.data())), length(pattern.size()) {
-    if (opts.regex || opts.pcre) {
+    const bool unicode_ci_literal = !opts.regex && !opts.pcre && opts.case_insensitive && has_non_ascii_byte(pattern);
+    if (opts.regex || opts.pcre || unicode_ci_literal) {
+      const std::string base_pat = unicode_ci_literal ? escape_literal_as_regex(pattern) : pattern;
       const std::string rx_pat = opts.word_regexp
-          ? (opts.pcre ? ("\\b(?:" + pattern + ")\\b")
-                       : ("(?:^|[^A-Za-z0-9_])(?:" + pattern + ")(?:$|[^A-Za-z0-9_])"))
-          : pattern;
+          ? (opts.pcre ? ("\\b(?:" + base_pat + ")\\b")
+                       : ("(?:^|[^A-Za-z0-9_])(?:" + base_pat + ")(?:$|[^A-Za-z0-9_])"))
+          : base_pat;
       regex = std::make_shared<detail::Regex>(rx_pat, opts.case_insensitive, opts.pcre);
       for (const auto& s : regex->anchors()) {
         Anchor a{reinterpret_cast<const uint8_t*>(s.data()), s.size()};
@@ -877,9 +903,10 @@ struct SearchPattern {
       }
       return false;
     }
+    const bool rx_ci = opts.case_insensitive || (regex && regex->is_case_insensitive());
     const uint8_t* hit = anchors.empty() ? start : stop;
     for (const auto& a : anchors) {
-      const uint8_t* h = opts.case_insensitive
+      const uint8_t* h = rx_ci
           ? neon_memmem_ci_impl(start, len, a.bytes, a.length, a.first, a.second)
           : neon_memmem_impl(start, len, a.bytes, a.length, a.first, a.second);
       if (h && h < hit) hit = h;
@@ -910,9 +937,10 @@ struct SearchPattern {
     if (!regex) {
       if (!find_literal_hit(data, data, data + len, opts)) return;
     } else if (!anchors.empty()) {
+      const bool rx_ci = opts.case_insensitive || regex->is_case_insensitive();
       bool any_anchor = false;
       for (const auto& a : anchors) {
-        const uint8_t* h = opts.case_insensitive
+        const uint8_t* h = rx_ci
             ? neon_memmem_ci_impl(data, len, a.bytes, a.length, a.first, a.second)
             : neon_memmem_impl(data, len, a.bytes, a.length, a.first, a.second);
         if (h) { any_anchor = true; break; }
@@ -1103,7 +1131,8 @@ struct SearchPattern {
       for (size_t i = 0; i < anchors.size(); ++i) {
         if (!hits[i] || hits[i] < cur) {
           const auto& a = anchors[i];
-          auto find = opts.case_insensitive ? neon_memmem_ci_impl : neon_memmem_impl;
+          const bool rx_ci = opts.case_insensitive || regex->is_case_insensitive();
+          auto find = rx_ci ? neon_memmem_ci_impl : neon_memmem_impl;
           hits[i] = find(cur, static_cast<size_t>(end - cur), a.bytes, a.length, a.first, a.second);
           if (!hits[i]) hits[i] = end;
         }
@@ -1662,7 +1691,8 @@ static GrepStats scan_tree(const std::string& root_dir,
         return total;
       }
     }
-    int fd = ::open(root_dir.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    // Follow an explicitly named symlink root file (matching rg & grep_v2); directory walks keep O_NOFOLLOW.
+    int fd = ::open(root_dir.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd >= 0) {
       std::vector<uint8_t> buf;
       std::string out_buf;
@@ -1921,7 +1951,7 @@ static GrepStats scan_tree(const std::string& root_dir,
                 }
                 if (nm[1] == '\0' || (nm[1] == '.' && nm[2] == '\0')) continue;
                 if (slen == 4 && std::memcmp(nm, ".git", 4) == 0) continue;
-                if (skip_hidden) continue;
+                if (skip_hidden && !use_gitignore) continue;
               }
 
               if (otype == VNON) {
@@ -1991,7 +2021,7 @@ static GrepStats scan_tree(const std::string& root_dir,
               const size_t slen = re.name_len;
               const std::string_view name_sv(nm, slen);
               if (re.is_dir) {
-                if (cur_gi && cur_gi->is_ignored(dw.canon, name_sv, true)) continue;
+                if (should_skip_entry(cur_gi, dw.canon, name_sv, true, skip_hidden)) continue;
                 std::string child_rel;
                 if (!glob_filter.empty()) {
                   child_rel = join_rel(dw.rel_prefix, nm, slen);
@@ -2007,7 +2037,7 @@ static GrepStats scan_tree(const std::string& root_dir,
                 local_subdirs.push_back({sfd, join_path(dw.path, nm, slen), std::move(child_canon),
                                          std::move(child_rel), cur_gi, false});
               } else {
-                if (cur_gi && cur_gi->is_ignored(dw.canon, name_sv, false)) continue;
+                if (should_skip_entry(cur_gi, dw.canon, name_sv, false, skip_hidden)) continue;
                 if (!glob_filter.empty()) {
                   std::string entry_rel = join_rel(dw.rel_prefix, nm, slen);
                   if (!glob_filter.match_file(entry_rel, name_sv)) continue;
@@ -2538,7 +2568,7 @@ static size_t list_tree(const std::string& root_dir,
                 }
                 if (nm[1] == '\0' || (nm[1] == '.' && nm[2] == '\0')) continue;
                 if (slen == 4 && std::memcmp(nm, ".git", 4) == 0) continue;
-                if (skip_hidden) continue;
+                if (skip_hidden && !use_gitignore) continue;
               }
 
               if (otype == VNON) {
@@ -2608,7 +2638,7 @@ static size_t list_tree(const std::string& root_dir,
               const size_t slen = re.name_len;
               const std::string_view name_sv(nm, slen);
               if (re.is_dir) {
-                if (cur_gi && cur_gi->is_ignored(dw.canon, name_sv, true)) continue;
+                if (should_skip_entry(cur_gi, dw.canon, name_sv, true, skip_hidden)) continue;
                 std::string child_rel;
                 if (!glob_filter.empty()) {
                   child_rel = join_rel(dw.rel_prefix, nm, slen);
@@ -2628,7 +2658,7 @@ static size_t list_tree(const std::string& root_dir,
                 local_subdirs.push_back({sfd, std::move(sub), std::move(child_canon),
                                          std::move(child_rel), cur_gi, false});
               } else {
-                if (cur_gi && cur_gi->is_ignored(dw.canon, name_sv, false)) continue;
+                if (should_skip_entry(cur_gi, dw.canon, name_sv, false, skip_hidden)) continue;
                 if (!glob_filter.empty()) {
                   std::string entry_rel = join_rel(dw.rel_prefix, nm, slen);
                   if (!glob_filter.match_file(entry_rel, name_sv)) continue;

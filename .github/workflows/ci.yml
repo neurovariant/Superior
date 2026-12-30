@@ -55,3 +55,17 @@ jobs:
           docker stop smoke
           docker logs smoke 2>&1 | grep 'WARNING: unauthenticated'
           test "$(docker inspect --format '{{.State.ExitCode}}' smoke)" = 0
+
+  packaging-and-integrations:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Verify npm packaging tests
+        run: node --test packaging/npm/test/*.test.cjs
+      - name: Verify agent integrations and hint hook tests
+        run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest integrations/tests/test_sup_integrations.py -v
+      - name: Verify install.sh POSIX syntax
+        run: /bin/sh -n scripts/install.sh

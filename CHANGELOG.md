@@ -2,6 +2,21 @@
 
 All notable changes to `Superior` are documented in this file.
 
+## [0.4.0] - 2026-12-30
+
+### Added
+- **MCP `readOnlyHint: true` tool annotations:** All four `sup-mcp` tools now advertise `readOnlyHint: true`, `destructiveHint: false`, `idempotentHint: true`, and `openWorldHint: false` so MCP clients like Codex CLI auto-approve read-only searches under default approval policy.
+- **Token-saving MCP `output_mode` & batch-level shared defaults:** Added `output_mode` (`"content"`, `"files_with_matches"`, or `"count"`) to `sup_search` and `sup_search_batch`. `sup_search_batch` now also accepts shared top-level defaults (`path`, `paths`, `glob`, `globs`, `type`, `output_mode`, `case_insensitive`, `regex`, `pcre`, `word`, `context_lines`, `max_results`, `max_per_file`, `include_hidden`, `include_ignored`) inherited by plain-string and partial-object queries.
+- **29 ripgrep-style language `type` filters & hidden dotfile controls:** Added `-t` / `--type` and `-.` / `--hidden` to `sup` CLI plus `type` and `include_hidden` to `sup_search`, `sup_search_batch`, and `sup_files`, along with `-S` / `--smart-case` on the CLI and support for negated `.gitignore` rules over hidden files (e.g. `!.env.example`, `!.github/**`).
+- **Expanded native regex & Unicode engine:** Added Unicode general-category `\p{...}` / `\P{...}` properties (17 categories), Unicode simple case folding for `-i` / `case_insensitive`, inline regex flags (`(?i)`, `(?s)`, `(?m)`), named capture groups (`(?P<name>...)` / `(?<name>...)`), and faster alternation handling.
+- **Zero-staleness parallel freshness & lean MCP memory:** `sup-mcp` now checks `ctime` alongside `mtime`, `size`, and `ino`, parallelizes stat sweeps across up to 8 threads on large repositories (>= 1,024 files), and builds snapshots in an isolated `--internal-build-snapshot` subprocess with heap trimming (`malloc_zone_pressure_relief` / `malloc_trim`) to keep long-lived MCP RSS low.
+- **Zero-install-script npm packaging (`@neurovariant/sup`):** Added `packaging/npm/` (`build.cjs`, `launch.cjs`, `sup.cjs`, `sup-mcp.cjs`, `PUBLISHING.md`, and 16 `node:test` tests) distributing verified Linux x64/arm64 (glibc) and macOS arm64 binaries via platform `optionalDependencies`, wired into `.github/workflows/release.yml`.
+- **Agent integration kit (`integrations/`):** Added copy-paste `AGENT_SEARCH_GUIDANCE.md`, sandbox-first `harness_configs.json` across 12+ coding-agent harnesses, optional strictly non-blocking Claude Code `PreToolUse` hint hook (`claude-pretooluse-sup-hint.py`), and standalone verification tests.
+
+### Fixed
+- **Linux ARM64 & x86_64 glibc compatibility (`ubuntu:22.04` release container):** Built Linux release binaries inside `ubuntu:22.04` containers on native `ubuntu-24.04` and `ubuntu-24.04-arm` runners and added automated ELF verification enforcing `GLIBC <= 2.35`, `GLIBCXX <= 3.4.30`, and `CXXABI <= 1.3.13` (fixing `GLIBC_2.38` / `GLIBCXX_3.4.32` breakage on Debian 12 / Ubuntu 22.04 hosts).
+- **Hardened atomic installer (`scripts/install.sh`):** Stages extracted binaries inside the install directory, runs `LD_BIND_NOW=1` `--version` compatibility checks before replacing any existing installation, installs atomically via same-filesystem `mv`, and rolls back cleanly on error.
+
 ## [0.3.3] - 2026-12-28
 
 ### Added

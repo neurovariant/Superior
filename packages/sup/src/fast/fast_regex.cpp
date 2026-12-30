@@ -113,6 +113,57 @@ bool is_pure_ascii(std::string_view sv) {
   return true;
 }
 
+void append_utf8(std::string& out, int cp) {
+  if (cp < 0x80) {
+    out.push_back(static_cast<char>(cp));
+  } else if (cp < 0x800) {
+    out.push_back(static_cast<char>(0xc0 | (cp >> 6)));
+    out.push_back(static_cast<char>(0x80 | (cp & 0x3f)));
+  } else if (cp < 0x10000) {
+    out.push_back(static_cast<char>(0xe0 | (cp >> 12)));
+    out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3f)));
+    out.push_back(static_cast<char>(0x80 | (cp & 0x3f)));
+  } else {
+    out.push_back(static_cast<char>(0xf0 | (cp >> 18)));
+    out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3f)));
+    out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3f)));
+    out.push_back(static_cast<char>(0x80 | (cp & 0x3f)));
+  }
+}
+
+const CaseFoldEntry* find_unicode_fold(int cp) {
+  constexpr size_t N = sizeof(unicode_case_folds) / sizeof(unicode_case_folds[0]);
+  auto it = std::lower_bound(
+      unicode_case_folds, unicode_case_folds + N, cp,
+      [](const CaseFoldEntry& e, int x) { return e.cp < x; });
+  if (it != unicode_case_folds + N && it->cp == cp) return it;
+  return nullptr;
+}
+
+int literal_rarity_score(std::string_view s) {
+  if (s.empty()) return 0;
+  if (s.size() == 1) return 10;
+  int score = static_cast<int>(s.size()) * 10;
+  for (unsigned char c : s) {
+    if (c >= 'A' && c <= 'Z') score += 6;
+    else if (c >= '0' && c <= '9') score += 5;
+    else if (c == '_' || c == ':' || c == '$' || c == '@' || c == '#') score += 7;
+    else if (c >= 128) score += 8;
+  }
+  static constexpr std::string_view kCommonWords[] = {
+      "export", "import", "return", "const", "function", "class", "struct",
+      "public", "private", "static", "string", "default", "async", "await",
+      "namespace", "template", "typename", "include", "define", "nullptr",
+  };
+  for (auto w : kCommonWords) {
+    if (s == w) {
+      score -= 25;
+      break;
+    }
+  }
+  return score;
+}
+
 unsigned count_utf8_scalars(std::string_view sv) {
   unsigned count = 0;
   for (unsigned char c : sv) {
@@ -152,13 +203,15 @@ const uint8_t* find_lit_in_line(const uint8_t* cur, const uint8_t* end,
 struct Filter {
   TrigramQuery query;
   std::vector<std::string> anchors;
+  std::vector<std::string> required;
   bool exact = false;
 
-  size_t strength() const {
+  int strength() const {
     if (anchors.empty()) return 0;
-    size_t shortest = anchors.front().size();
-    for (const auto& s : anchors) shortest = std::min(shortest, s.size());
-    return shortest * max_anchors / anchors.size();
+    if (anchors.size() == 1) return literal_rarity_score(anchors.front()) * static_cast<int>(max_anchors);
+    int shortest = literal_rarity_score(anchors.front());
+    for (const auto& s : anchors) shortest = std::min(shortest, literal_rarity_score(s));
+    return shortest * static_cast<int>(max_anchors) / static_cast<int>(anchors.size());
   }
 };
 }  // namespace
@@ -173,7 +226,19 @@ struct Regex::WideClass {
       if (r.lo <= c && c <= r.hi) return !negated;
     for (char code : properties) {
       const int lower = code | 32;
-      bool member = lower == 'd' ? contains(digits, c) : lower == 's' ? contains(spaces, c) : word(c);
+      bool member = false;
+      switch (lower) {
+        case 'd': member = contains(digits, c); break;
+        case 's': member = contains(spaces, c); break;
+        case 'w': member = word(c); break;
+        case 'l': member = contains(letters, c); break;
+        case 'u': member = contains(upper_letters, c); break;
+        case 'o': member = contains(lower_letters, c); break;
+        case 'p': member = contains(punct, c); break;
+        case 'y': member = contains(symbols, c); break;
+        case 'z': member = contains(separators, c); break;
+        default: member = false; break;
+      }
       if (member == (code == lower)) return !negated;
     }
     return negated;
@@ -183,6 +248,7 @@ struct Regex::WideClass {
 struct Regex::Node {
   enum Kind { Text, Class, Assertion, Concat, Alt, Repeat, Capture, Backref, Lookahead, Lookbehind } kind;
   std::string text;
+  bool ci = false;
   Bytes bytes;
   std::shared_ptr<WideClass> wide;
   WideClass& unicode() {
@@ -223,28 +289,35 @@ struct Regex::Node {
 
   // Both filters are necessary conditions. A nullable branch must disable
   // pruning for its whole disjunction, but not for adjacent required terms.
-  Filter filter() const {
+  Filter filter(bool global_ci) const {
     if (kind == Text) {
       Filter f;
-      if (text.size() >= 3) f.query = {TrigramQuery::Literal, text, {}};
-      if (text.find('\n') == text.npos) {
-        f.anchors.push_back(text);
-        f.exact = true;
+      // Non-ASCII case-insensitive text cannot use ASCII-only trigram/byte anchors safely.
+      const bool non_ascii_ci = (ci || global_ci) && !is_pure_ascii(text);
+      // Mixed-case subnode (ci differs from global_ci) cannot use case-sensitive anchors safely.
+      const bool mixed_ci = (ci != global_ci);
+      if (!non_ascii_ci && !mixed_ci) {
+        if (text.size() >= 3) f.query = {TrigramQuery::Literal, text, {}};
+        if (text.find('\n') == text.npos && !text.empty()) {
+          f.anchors.push_back(text);
+          if (text.size() >= 2) f.required.push_back(text);
+          f.exact = true;
+        }
       }
       return f;
     }
     if (kind == Capture) {
-      return children.empty() ? Filter{} : children.front().filter();
+      return children.empty() ? Filter{} : children.front().filter(global_ci);
     }
     if (kind == Lookahead || kind == Lookbehind) {
       if (!positive || children.empty()) return {};
-      auto f = children.front().filter();
+      auto f = children.front().filter(global_ci);
       f.exact = false;
       return f;
     }
     if (kind == Backref) return {};
     if (kind == Repeat && min) {
-      auto f = children.front().filter();
+      auto f = children.front().filter(global_ci);
       f.exact &= min == 1;
       return f;
     }
@@ -256,7 +329,7 @@ struct Regex::Node {
     f.query.kind = either ? TrigramQuery::Or : TrigramQuery::And;
     for (size_t i = 0; i < children.size(); ++i) {
       const Node& child = children[i];
-      auto term = child.filter();
+      auto term = child.filter(global_ci);
       if (term.query.kind != TrigramQuery::All)
         f.query.children.push_back(std::move(term.query));
       else if (either)
@@ -266,8 +339,16 @@ struct Regex::Node {
         unanchored |= term.anchors.empty() || f.anchors.size() + term.anchors.size() > max_anchors;
         if (!unanchored)
           for (auto& s : term.anchors) f.anchors.push_back(std::move(s));
-      } else if (term.strength() > f.strength()) {
-        f.anchors = std::move(term.anchors);
+      } else {
+        for (auto& req : term.required) {
+          if (f.required.size() < max_anchors &&
+              std::find(f.required.begin(), f.required.end(), req) == f.required.end()) {
+            f.required.push_back(std::move(req));
+          }
+        }
+        if (term.strength() > f.strength()) {
+          f.anchors = std::move(term.anchors);
+        }
       }
 
       // Contiguous literal fusion across positive lookahead/lookbehind boundaries in Concat
@@ -277,7 +358,7 @@ struct Regex::Node {
         if (next_ch.kind == Lookahead && next_ch.positive && !next_ch.children.empty()) {
           auto a = child.trailing_text();
           auto b = next_ch.children.front().leading_text();
-          if (!a.empty() && !b.empty()) {
+          if (!a.empty() && !b.empty() && child.ci == global_ci && next_ch.children.front().ci == global_ci) {
             fused.reserve(a.size() + b.size());
             fused.append(a);
             fused.append(b);
@@ -285,19 +366,20 @@ struct Regex::Node {
         } else if (child.kind == Lookbehind && child.positive && !child.children.empty()) {
           auto a = child.children.front().trailing_text();
           auto b = next_ch.leading_text();
-          if (!a.empty() && !b.empty()) {
+          if (!a.empty() && !b.empty() && child.children.front().ci == global_ci && next_ch.ci == global_ci) {
             fused.reserve(a.size() + b.size());
             fused.append(a);
             fused.append(b);
           }
         }
-        if (!fused.empty()) {
+        if (!fused.empty() && (!global_ci || is_pure_ascii(fused))) {
           if (fused.size() >= 3) {
             f.query.children.push_back({TrigramQuery::Literal, fused, {}});
           }
           Filter ff;
-          ff.anchors.push_back(std::move(fused));
+          ff.anchors.push_back(fused);
           if (ff.strength() > f.strength()) f.anchors = std::move(ff.anchors);
+          if (f.required.size() < max_anchors) f.required.push_back(std::move(fused));
         }
       }
     }
@@ -460,6 +542,7 @@ struct Regex::Parser {
   std::string_view pattern;
   bool insensitive;
   bool pcre;
+  bool dot_all = false;
   size_t pos = 0;
   uint16_t num_captures = 0;
 
@@ -480,6 +563,58 @@ struct Regex::Parser {
       if (n > Regex::max_repeat_count) error("repetition count exceeds maximum (256)");
     }
     return n;
+  }
+  int hex_digit() {
+    const int c = peek();
+    if (c >= '0' && c <= '9') { ++pos; return c - '0'; }
+    if (c >= 'a' && c <= 'f') { ++pos; return 10 + (c - 'a'); }
+    if (c >= 'A' && c <= 'F') { ++pos; return 10 + (c - 'A'); }
+    return -1;
+  }
+
+  void add_unicode_property(Node& node, std::string_view prop, bool negated_prop) {
+    // Map common Unicode general categories and aliases to precomputed rg 16.0.0 tables.
+    auto set_ascii = [&](auto pred) {
+      for (int i = 0; i < 128; ++i) {
+        if (pred(i) != negated_prop) node.bytes.set(i);
+      }
+    };
+    if (prop == "L" || prop == "Letter") {
+      node.unicode().properties.push_back(negated_prop ? 'L' : 'l');
+      set_ascii([](int i) { return (i >= 'A' && i <= 'Z') || (i >= 'a' && i <= 'z'); });
+    } else if (prop == "Lu" || prop == "Uppercase_Letter") {
+      node.unicode().properties.push_back(negated_prop ? 'U' : 'u');
+      set_ascii([](int i) { return i >= 'A' && i <= 'Z'; });
+    } else if (prop == "Ll" || prop == "Lowercase_Letter") {
+      node.unicode().properties.push_back(negated_prop ? 'O' : 'o');
+      set_ascii([](int i) { return i >= 'a' && i <= 'z'; });
+    } else if (prop == "N" || prop == "Nd" || prop == "Number" || prop == "Decimal_Number") {
+      node.unicode().properties.push_back(negated_prop ? 'D' : 'd');
+      set_ascii([](int i) { return i >= '0' && i <= '9'; });
+    } else if (prop == "P" || prop == "Punctuation") {
+      node.unicode().properties.push_back(negated_prop ? 'P' : 'p');
+      set_ascii([](int i) {
+        return (i >= '!' && i <= '/') || (i >= ':' && i <= '@') ||
+               (i >= '[' && i <= '`') || (i >= '{' && i <= '~');
+      });
+    } else if (prop == "S" || prop == "Symbol") {
+      node.unicode().properties.push_back(negated_prop ? 'Y' : 'y');
+      set_ascii([](int i) {
+        return i == '$' || i == '+' || i == '<' || i == '=' || i == '>' ||
+               i == '^' || i == '`' || i == '|' || i == '~';
+      });
+    } else if (prop == "Z" || prop == "Separator") {
+      node.unicode().properties.push_back(negated_prop ? 'Z' : 'z');
+      set_ascii([](int i) { return i == ' '; });
+    } else if (prop == "ASCII") {
+      if (!negated_prop) {
+        node.bytes.set();
+      } else {
+        node.unicode().negated = true;
+      }
+    } else {
+      error("unsupported Unicode property escape");
+    }
   }
 
   // Return a scalar, or -1 for a class escape.
@@ -502,6 +637,50 @@ struct Regex::Parser {
         return '\t';
       case 'r':
         return '\r';
+      case 'a':
+        return '\a';
+      case 'f':
+        return '\f';
+      case 'v':
+        return '\v';
+      case 'x': {
+        if (eat('{')) {
+          int val = 0, digits_seen = 0;
+          while (!eat('}')) {
+            int d = hex_digit();
+            if (d < 0 || ++digits_seen > 6) error("invalid \\x{...} escape");
+            val = (val << 4) | d;
+          }
+          if (digits_seen == 0 || val > 0x10ffff || (val >= 0xd800 && val <= 0xdfff))
+            error("invalid Unicode codepoint in \\x{...}");
+          return val;
+        }
+        int hi = hex_digit();
+        int lo = hex_digit();
+        if (hi < 0 || lo < 0) error("invalid \\xHH escape");
+        return (hi << 4) | lo;
+      }
+      case 'u': {
+        if (eat('{')) {
+          int val = 0, digits_seen = 0;
+          while (!eat('}')) {
+            int d = hex_digit();
+            if (d < 0 || ++digits_seen > 6) error("invalid \\u{...} escape");
+            val = (val << 4) | d;
+          }
+          if (digits_seen == 0 || val > 0x10ffff || (val >= 0xd800 && val <= 0xdfff))
+            error("invalid Unicode codepoint in \\u{...}");
+          return val;
+        }
+        int val = 0;
+        for (int i = 0; i < 4; ++i) {
+          int d = hex_digit();
+          if (d < 0) error("invalid \\uHHHH escape");
+          val = (val << 4) | d;
+        }
+        if (val >= 0xd800 && val <= 0xdfff) error("surrogate codepoint in \\uHHHH");
+        return val;
+      }
       case 'd':
       case 'D':
       case 's':
@@ -519,8 +698,22 @@ struct Regex::Parser {
         return -1;
       }
       case 'p':
-      case 'P':
-        error("Unicode property escapes (\\p{...}/\\P{...}) are not supported");
+      case 'P': {
+        const bool neg = (c == 'P');
+        std::string prop;
+        if (eat('{')) {
+          const size_t start_p = pos;
+          while (peek() != -1 && peek() != '}') ++pos;
+          prop = std::string(pattern.substr(start_p, pos - start_p));
+          if (!eat('}')) error("unclosed \\p{...} property");
+        } else if (peek() != -1) {
+          prop.push_back(static_cast<char>(pattern[pos++]));
+        } else {
+          error("incomplete \\p property");
+        }
+        add_unicode_property(node, prop, neg);
+        return -1;
+      }
       default:
         if (c < ' ' || c > '~' || (word(c) && c != '_')) error("unsupported escape");
         return c;
@@ -543,6 +736,17 @@ struct Regex::Parser {
       if (lo >= 0) {
         for (int i = lo; i <= hi && i < 128; ++i) n.bytes.set(i);
         if (hi >= 128) n.unicode().ranges.push_back({lo, hi});
+        if (insensitive && hi - lo <= 1024) {
+          for (int cp = lo; cp <= hi; ++cp) {
+            if (const CaseFoldEntry* fe = find_unicode_fold(cp)) {
+              for (int a : fe->alt) {
+                if (a < 0) break;
+                if (a < 128) n.bytes.set(a);
+                else n.unicode().ranges.push_back({a, a});
+              }
+            }
+          }
+        }
       }
     }
     if (insensitive) fold(n.bytes);
@@ -561,6 +765,106 @@ struct Regex::Parser {
           if (!eat(')')) error("unclosed group");
           return n;
         }
+        // Named capture group: (?P<name>...)
+        if (peek() == 'P' && pos + 1 < pattern.size() && pattern[pos + 1] == '<') {
+          pos += 2;
+          const size_t name_start = pos;
+          while (peek() != -1 && peek() != '>') {
+            if (!ascii_word(peek())) error("invalid named capture group");
+            ++pos;
+          }
+          if (pos == name_start || !eat('>')) error("unclosed named capture group");
+          if (pcre) {
+            const uint16_t gid = ++num_captures;
+            auto inner = expression(depth + 1);
+            if (!eat(')')) error("unclosed group");
+            if (gid < max_captures) {
+              Node cap(Node::Capture);
+              cap.group_id = gid;
+              cap.children.push_back(std::move(inner));
+              return cap;
+            }
+            return inner;
+          }
+          auto n = expression(depth + 1);
+          if (!eat(')')) error("unclosed group");
+          return n;
+        }
+        // Lookbehind (?<=...) / (?<!...) OR named capture (?<name>...)
+        if (eat('<')) {
+          if (peek() == '=' || peek() == '!') {
+            if (!pcre) error("lookbehind requires -P (PCRE) mode");
+            const bool pos_lb = eat('=');
+            if (!pos_lb) (void)eat('!');
+            Node lb(Node::Lookbehind);
+            lb.positive = pos_lb;
+            lb.children.push_back(expression(depth + 1));
+            if (!eat(')')) error("unclosed group");
+            auto bounds = lb.children.front().measure_lookbehind();
+            lb.lb_min = static_cast<uint16_t>(bounds.min_s);
+            lb.lb_max = static_cast<uint16_t>(bounds.max_s);
+            return lb;
+          }
+          const size_t name_start = pos;
+          while (peek() != -1 && peek() != '>') {
+            if (!ascii_word(peek())) error("invalid named capture group");
+            ++pos;
+          }
+          if (pos == name_start || !eat('>')) error("unclosed named capture group");
+          if (pcre) {
+            const uint16_t gid = ++num_captures;
+            auto inner = expression(depth + 1);
+            if (!eat(')')) error("unclosed group");
+            if (gid < max_captures) {
+              Node cap(Node::Capture);
+              cap.group_id = gid;
+              cap.children.push_back(std::move(inner));
+              return cap;
+            }
+            return inner;
+          }
+          auto n = expression(depth + 1);
+          if (!eat(')')) error("unclosed group");
+          return n;
+        }
+        // Inline flags: (?i), (?-i), (?s), (?m), (?im:...)
+        if (peek() == 'i' || peek() == 's' || peek() == 'm' || peek() == '-') {
+          bool new_ci = insensitive;
+          bool new_dot_all = dot_all;
+          bool setting = true;
+          bool saw_flag = false;
+          while (peek() == 'i' || peek() == 's' || peek() == 'm' || peek() == '-') {
+            const char f = static_cast<char>(pattern[pos++]);
+            if (f == '-') {
+              setting = false;
+              continue;
+            }
+            saw_flag = true;
+            if (f == 'i') new_ci = setting;
+            else if (f == 's') new_dot_all = setting;
+            // 'm' is already line-by-line in sup single-line mode.
+          }
+          if (!saw_flag) error("unsupported group");
+          if (eat(')')) {
+            insensitive = new_ci;
+            dot_all = new_dot_all;
+            Node empty(Node::Text);
+            empty.ci = insensitive;
+            return empty;
+          }
+          if (eat(':')) {
+            const bool saved_ci = insensitive;
+            const bool saved_dot = dot_all;
+            insensitive = new_ci;
+            dot_all = new_dot_all;
+            auto n = expression(depth + 1);
+            insensitive = saved_ci;
+            dot_all = saved_dot;
+            if (!eat(')')) error("unclosed group");
+            return n;
+          }
+          error("unsupported group");
+        }
         if (pcre) {
           if (eat('=')) {
             Node la(Node::Lookahead);
@@ -575,23 +879,6 @@ struct Regex::Parser {
             la.children.push_back(expression(depth + 1));
             if (!eat(')')) error("unclosed group");
             return la;
-          }
-          if (eat('<')) {
-            bool pos_lb = false;
-            if (eat('='))
-              pos_lb = true;
-            else if (eat('!'))
-              pos_lb = false;
-            else
-              error("unsupported group");
-            Node lb(Node::Lookbehind);
-            lb.positive = pos_lb;
-            lb.children.push_back(expression(depth + 1));
-            if (!eat(')')) error("unclosed group");
-            auto bounds = lb.children.front().measure_lookbehind();
-            lb.lb_min = static_cast<uint16_t>(bounds.min_s);
-            lb.lb_max = static_cast<uint16_t>(bounds.max_s);
-            return lb;
           }
         }
         error("unsupported group");
@@ -626,6 +913,16 @@ struct Regex::Parser {
         pos += 2;
         return n;
       }
+      if (nxt == 'A') {
+        n.assertion = Begin;
+        pos += 2;
+        return n;
+      }
+      if (nxt == 'z' || nxt == 'Z') {
+        n.assertion = End;
+        pos += 2;
+        return n;
+      }
       if (nxt >= '1' && nxt <= '9') {
         if (!pcre) error("backreferences require -P (PCRE) mode");
         Node br(Node::Backref);
@@ -636,20 +933,18 @@ struct Regex::Parser {
     }
     n.kind = Node::Class;
     if (eat('.')) {
-      n.bytes.set().reset('\n');
+      n.bytes.set();
+      if (!dot_all) n.bytes.reset('\n');
       n.unicode().negated = true;
       return n;
     }
     if (peek() == '*' || peek() == '+' || peek() == '?' || peek() == '{')
       error("quantifier without operand");
-    const auto start = pos;
     const int c = character(n);
     if (c >= 0) {
       n.kind = Node::Text;
-      if (c >= 128)
-        n.text = pattern.substr(start, pos - start);
-      else
-        n.text.push_back(static_cast<char>(c));
+      n.ci = insensitive;
+      append_utf8(n.text, c);
     }
     return n;
   }
@@ -674,12 +969,18 @@ struct Regex::Parser {
     return repeat;
   }
   Node expression(unsigned depth) {
+    const bool saved_ci = insensitive;
+    const bool saved_dot = dot_all;
     Node alt(Node::Alt);
     do {
+      insensitive = saved_ci;
+      dot_all = saved_dot;
       Node seq(Node::Concat);
       while (peek() != -1 && peek() != ')' && peek() != '|') {
         auto n = term(depth);
-        if (n.kind == Node::Text && !seq.children.empty() && seq.children.back().kind == Node::Text)
+        if (n.kind == Node::Text && n.text.empty()) continue;
+        if (n.kind == Node::Text && !seq.children.empty() &&
+            seq.children.back().kind == Node::Text && seq.children.back().ci == n.ci)
           seq.children.back().text += n.text;
         else
           seq.children.push_back(std::move(n));
@@ -707,6 +1008,7 @@ uint32_t Regex::compile(const Node& n, uint32_t next) {
     case Node::Text: {
       auto base = reinterpret_cast<const uint8_t*>(n.text.data());
       auto end = base + n.text.size();
+      const bool node_ci = n.ci || insensitive_;
       while (end > base) {
         auto start = end - 1;
         while (start > base && (*start & 0xc0) == 0x80) --start;
@@ -715,10 +1017,30 @@ uint32_t Regex::compile(const Node& n, uint32_t next) {
         State s{Consume, next};
         if (c < 128) {
           s.bytes.set(c);
-          if (insensitive_) fold(s.bytes);
+          if (node_ci) {
+            fold(s.bytes);
+            if (const CaseFoldEntry* fe = find_unicode_fold(c)) {
+              auto wide = std::make_shared<WideClass>();
+              for (int a : fe->alt) {
+                if (a < 0) break;
+                if (a < 128) s.bytes.set(a);
+                else wide->ranges.push_back({a, a});
+              }
+              if (!wide->ranges.empty()) s.wide = std::move(wide);
+            }
+          }
         } else {
           auto wide = std::make_shared<WideClass>();
           wide->ranges.push_back({c, c});
+          if (node_ci) {
+            if (const CaseFoldEntry* fe = find_unicode_fold(c)) {
+              for (int a : fe->alt) {
+                if (a < 0) break;
+                if (a < 128) s.bytes.set(a);
+                else wide->ranges.push_back({a, a});
+              }
+            }
+          }
           s.wide = std::move(wide);
         }
         next = emit(s);
@@ -959,7 +1281,24 @@ uint32_t Regex::compile_pcre(const Node& n, uint32_t next) {
 
 Regex::Regex(std::string_view pattern, bool insensitive, bool pcre)
     : insensitive_(insensitive) {
-  Parser parser{pattern, insensitive, pcre};
+  // Fast hoist for top-level leading `(?i)` / `(?m)` / `(?s)` so global case-insensitivity
+  // preserves full SIMD & trigram indexing speed.
+  if (!insensitive_ && pattern.size() >= 4 && pattern[0] == '(' && pattern[1] == '?') {
+    size_t k = 2;
+    bool set_ci = false;
+    bool valid_hoist = true;
+    while (k < pattern.size() && pattern[k] != ')') {
+      if (pattern[k] == 'i') set_ci = true;
+      else if (pattern[k] == 'm' || pattern[k] == 's') { /* allowed */ }
+      else { valid_hoist = false; break; }
+      ++k;
+    }
+    if (valid_hoist && set_ci && k < pattern.size() && pattern[k] == ')' &&
+        pattern.find("(?-", k + 1) == pattern.npos) {
+      insensitive_ = true;
+    }
+  }
+  Parser parser{pattern, insensitive_, pcre};
   if (pattern.size() > max_states) parser.error("pattern too long");
   if (pattern.find('\n') != pattern.npos) parser.error("expected a single-line pattern");
   auto root = parser.expression(0);
@@ -968,18 +1307,33 @@ Regex::Regex(std::string_view pattern, bool insensitive, bool pcre)
 
   use_backtrack_ = pcre && root.uses_pcre_features();
 
-  auto filter = root.filter();
+  auto filter = root.filter(insensitive_);
   query_ = std::move(filter.query);
   anchors_ = std::move(filter.anchors);
+  required_literals_ = std::move(filter.required);
+  // Sort required literals rarest-first so cheap line prefiltering rejects fastest.
+  std::sort(required_literals_.begin(), required_literals_.end(),
+            [](const std::string& a, const std::string& b) {
+              return literal_rarity_score(a) > literal_rarity_score(b);
+            });
   exact_ = filter.exact;
 
   if (!use_backtrack_) {
     start_ = compile(root, emit({Accept}));
-    if (anchors_.size() == 1 && root.kind == Node::Concat && !root.children.empty() &&
-        root.children.front().kind == Node::Text && root.children.front().text == anchors_.front()) {
-      prefix_ = anchors_.front().size();
+    if (root.kind == Node::Concat && !root.children.empty() &&
+        root.children.front().kind == Node::Assertion &&
+        root.children.front().assertion == Begin) {
+      anchored_begin_ = true;
+    }
+    if (root.kind == Node::Concat && !root.children.empty() &&
+        root.children.front().kind == Node::Text &&
+        !root.children.front().text.empty() &&
+        root.children.front().ci == insensitive_ &&
+        (!insensitive_ || is_pure_ascii(root.children.front().text))) {
+      prefix_lit_ = root.children.front().text;
+      prefix_ = prefix_lit_.size();
       after_prefix_ = start_;
-      for (uint8_t c : anchors_.front())
+      for (uint8_t c : prefix_lit_)
         if ((c & 0xc0) != 0x80) after_prefix_ = states_[after_prefix_].next;
       // A loop over every byte except its single exit delimiter can scan
       // directly to that delimiter (e.g. quoted strings and template names).
@@ -1062,37 +1416,68 @@ Regex::Regex(std::string_view pattern, bool insensitive, bool pcre)
 
 bool Regex::matches(const uint8_t* begin, const uint8_t* end, const uint8_t* hit, Scratch& s) const {
   if (exact_) return true;
+  // Multi-literal Concat prefilter: reject lines missing any required literal before touching NFA.
+  if (required_literals_.size() > 1) {
+    const bool single_anchor = (anchors_.size() == 1);
+    for (const auto& req : required_literals_) {
+      if (single_anchor && req == anchors_.front()) continue;
+      if (!find_lit_in_line(begin, end, reinterpret_cast<const uint8_t*>(req.data()), req.size(), insensitive_)) {
+        return false;
+      }
+    }
+  }
   if (use_backtrack_) {
     if (fast_pcre_ == FastWordSpaceBackref) {
       return match_word_space_backref(begin, end, s);
     }
     return simulate_pcre(begin, end, hit, s);
   }
+  if (anchored_begin_) {
+    return simulate_anchored(begin, end, begin, start_, s);
+  }
   if (prefix_) {
-    // NEON already consumed the first literal. Follow deterministic byte
-    // transitions directly. On ambiguity or failure, simulate the suffix
-    // once, including overlapping starts, never rescan per occurrence.
-    auto pc = after_prefix_;
-    auto p = hit + prefix_;
-    if (delimiter_ >= 0 && p < end && *p != delimiter_)
-      return std::memchr(p + 1, delimiter_, end - (p + 1)) != nullptr;
-    for (;;) {
-      const auto& state = states_[pc];
-      if (state.op == Accept) return true;
-      if (p < end && *p >= 128) break;
-      if (state.op == Consume && p < end && state.bytes[*p]) {
-        pc = state.next;
-      } else if (state.op == Split) {
-        auto& a = states_[state.next];
-        auto& b = states_[state.other];
-        if (a.op == Accept || b.op == Accept) return true;
-        if (a.op != Consume || b.op != Consume || p == end || a.bytes[*p] == b.bytes[*p]) break;
-        pc = a.bytes[*p] ? a.next : b.next;
-      } else
-        break;
-      ++p;
+    // Every match MUST begin at an occurrence of prefix_lit_. Jump between occurrences
+    // using SIMD memchr/memcmp and verify each with anchored NFA (stops immediately on
+    // mismatch instead of scanning megabyte minified lines byte-by-byte).
+    const auto* plit = reinterpret_cast<const uint8_t*>(prefix_lit_.data());
+    const bool hit_is_prefix = (anchors_.size() == 1 && anchors_.front() == prefix_lit_);
+    const uint8_t* p = hit_is_prefix ? hit : find_lit_in_line(begin, end, plit, prefix_, insensitive_);
+    while (p != nullptr) {
+      const uint8_t* after = p + prefix_;
+      if (delimiter_ >= 0 && after < end && *after != delimiter_) {
+        if (std::memchr(after + 1, delimiter_, static_cast<size_t>(end - (after + 1))) != nullptr)
+          return true;
+      } else {
+        auto pc = after_prefix_;
+        auto q = after;
+        bool decided = false;
+        for (;;) {
+          const auto& state = states_[pc];
+          if (state.op == Accept) return true;
+          if (q < end && *q >= 128) break;
+          if (state.op == Consume) {
+            if (q == end || !state.bytes[*q]) {
+              decided = true;
+              break;
+            }
+            pc = state.next;
+          } else if (state.op == Split) {
+            const auto& a = states_[state.next];
+            const auto& b = states_[state.other];
+            if (a.op == Accept || b.op == Accept) return true;
+            if (a.op != Consume || b.op != Consume || q == end || a.bytes[*q] == b.bytes[*q]) break;
+            pc = a.bytes[*q] ? a.next : b.next;
+          } else {
+            break;
+          }
+          ++q;
+        }
+        if (!decided && simulate_anchored(begin, end, after, after_prefix_, s)) return true;
+      }
+      if (p + 1 >= end) break;
+      p = find_lit_in_line(p + 1, end, plit, prefix_, insensitive_);
     }
-    return simulate(begin, end, hit, s);
+    return false;
   }
   return simulate(begin, end, begin, s);
 }
@@ -1514,6 +1899,69 @@ bool Regex::simulate_pcre(const uint8_t* begin, const uint8_t* end, const uint8_
     const uint8_t* next_pos = pos;
     (void)decode(next_pos, end);
     pos = next_pos;
+  }
+}
+
+bool Regex::simulate_anchored(const uint8_t* begin, const uint8_t* end, const uint8_t* pos,
+                              uint32_t entry_pc, Scratch& s) const {
+  if (s.seen.size() < states_.size()) {
+    s.seen.resize(states_.size());
+    s.active.reserve(states_.size());
+    s.next.reserve(states_.size());
+    s.stack.reserve(states_.size());
+  }
+  s.active.clear();
+  s.stack.clear();
+  s.active.push_back(entry_pc);
+  int previous = decode_prev(begin, pos);
+  for (;;) {
+    auto following = pos;
+    const int c = pos == end ? -1 : decode(following, end);
+    if (++s.generation == 0) {
+      std::fill(s.seen.begin(), s.seen.end(), 0);
+      ++s.generation;
+    }
+    auto enqueue = [&](uint32_t pc) {
+      if (s.seen[pc] != s.generation) {
+        s.seen[pc] = s.generation;
+        s.stack.push_back(pc);
+      }
+    };
+    for (auto pc : s.active) enqueue(pc);
+    s.next.clear();
+    while (!s.stack.empty()) {
+      auto pc = s.stack.back();
+      s.stack.pop_back();
+      const auto& state = states_[pc];
+      switch (state.op) {
+        case Accept:
+          return true;
+        case Consume:
+          if (c >= 0 && (c < 128 ? state.bytes[c] : state.wide && state.wide->matches(c)))
+            s.next.push_back(state.next);
+          break;
+        case Split:
+          enqueue(state.next);
+          enqueue(state.other);
+          break;
+        case Begin:
+          if (pos == begin) enqueue(state.next);
+          break;
+        case End:
+          if (pos == end) enqueue(state.next);
+          break;
+        case Boundary:
+        case NonBoundary: {
+          const bool boundary = word(previous) != word(c);
+          if (boundary == (state.op == Boundary)) enqueue(state.next);
+          break;
+        }
+      }
+    }
+    if (s.next.empty() || pos == end) return false;
+    previous = c;
+    pos = following;
+    s.active.swap(s.next);
   }
 }
 

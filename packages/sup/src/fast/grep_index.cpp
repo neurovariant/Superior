@@ -70,7 +70,7 @@ inline uint32_t unpermute_trigram(uint32_t key) noexcept {
 inline uint64_t align8(uint64_t v) noexcept { return (v + 7ULL) & ~7ULL; }
 
 inline bool is_binary_prefix(const uint8_t* buf, size_t len) noexcept {
-  return std::memchr(buf, 0, std::min<size_t>(len, 4096)) != nullptr;
+  return std::memchr(buf, 0, std::min<size_t>(len, 65536)) != nullptr;
 }
 
 inline void require(bool ok, const char* msg = "Corrupt grep index") {
@@ -757,7 +757,7 @@ std::vector<std::string> enumerate_files(const std::string& root_dir,
           }
           if (nm[1] == '\0' || (nm[1] == '.' && nm[2] == '\0')) continue;
           if (slen == 4 && std::memcmp(nm, ".git", 4) == 0) continue;
-          if (skip_hidden) continue;
+          if (skip_hidden && !use_gitignore) continue;
         }
         if (otype == VNON) {
           struct stat st{};
@@ -817,7 +817,7 @@ std::vector<std::string> enumerate_files(const std::string& root_dir,
           }
           if (nm[1] == '\0' || (nm[1] == '.' && nm[2] == '\0')) continue;
           if (slen == 4 && std::memcmp(nm, ".git", 4) == 0) continue;
-          if (skip_hidden) continue;
+          if (skip_hidden && !use_gitignore) continue;
         }
         unsigned char dtype = ent->d_type;
         if (dtype == DT_UNKNOWN) {
@@ -849,14 +849,14 @@ std::vector<std::string> enumerate_files(const std::string& root_dir,
         const size_t slen = re.len;
         const std::string_view name_sv(nm, slen);
         if (re.is_dir) {
-          if (cur_gi && cur_gi->is_ignored(item.canon, name_sv, true)) continue;
+          if (should_skip_entry(cur_gi, item.canon, name_sv, true, skip_hidden)) continue;
           std::string child_rel = join_rel(item.rel_prefix, nm, slen);
           if (!glob_filter.empty() && glob_filter.should_skip_dir(child_rel, name_sv)) continue;
           child_rel.push_back('/');
           std::string child_canon = use_gitignore ? join(item.canon, nm, slen) : std::string{};
           q.push_back({join(dp, nm, slen), std::move(child_canon), std::move(child_rel), cur_gi, false});
         } else {
-          if (cur_gi && cur_gi->is_ignored(item.canon, name_sv, false)) continue;
+          if (should_skip_entry(cur_gi, item.canon, name_sv, false, skip_hidden)) continue;
           if (!glob_filter.empty()) {
             std::string entry_rel = join_rel(item.rel_prefix, nm, slen);
             if (!glob_filter.match_file(entry_rel, name_sv)) continue;
@@ -972,11 +972,18 @@ IndexStats build_index_v2(const std::string& root_dir,
   };
   std::vector<BlockPostings> blocks(num_blocks);
 
-  // Snapshot / line-accel per-doc storage
-  std::vector<std::vector<uint8_t>> stored_docs(opts.snapshot ? num_files : 0);
+  // Snapshot / line-accel per-block contiguous storage.
+  // Keeping 64 docs per contiguous >=256 KiB buffer avoids thousands of small
+  // per-file heap allocations that pin empty macOS Malloc Small magazines in RSS.
+  struct BlockDocs {
+    std::array<uint64_t, kBlockDocs + 1> offs{};
+    std::vector<uint8_t> data;
+  };
+  std::vector<BlockDocs> block_docs(opts.snapshot ? num_blocks : 0);
   std::vector<uint32_t> raw_sizes(opts.snapshot ? num_files : 0, 0);
   // If both compress_snapshot and line_index are requested, we keep raw_docs briefly for pass 2
-  std::vector<std::vector<uint8_t>> raw_docs_for_lines((opts.snapshot && opts.line_index && opts.compress_snapshot) ? num_files : 0);
+  std::vector<BlockDocs> raw_block_docs_for_lines(
+      (opts.snapshot && opts.line_index && opts.compress_snapshot) ? num_blocks : 0);
   std::vector<std::vector<uint32_t>> doc_line_starts(opts.line_index ? num_files : 0);
 
   std::atomic<uint32_t> next_block{0};
@@ -1007,9 +1014,23 @@ IndexStats build_index_v2(const std::string& root_dir,
 
       const uint32_t doc_begin = blk * kBlockDocs;
       const uint32_t doc_end = std::min(num_files, doc_begin + kBlockDocs);
+      const uint32_t doc_count = doc_end - doc_begin;
+
+      if (opts.snapshot) {
+        block_docs[blk].data.reserve(256 * 1024);
+        if (opts.line_index && opts.compress_snapshot) {
+          raw_block_docs_for_lines[blk].data.reserve(256 * 1024);
+        }
+      }
 
       for (uint32_t doc_id = doc_begin; doc_id < doc_end; ++doc_id) {
         const uint32_t local_doc = doc_id - doc_begin;
+        if (opts.snapshot) {
+          block_docs[blk].offs[local_doc] = block_docs[blk].data.size();
+          if (opts.line_index && opts.compress_snapshot) {
+            raw_block_docs_for_lines[blk].offs[local_doc] = raw_block_docs_for_lines[blk].data.size();
+          }
+        }
         int fd = ::open(files[doc_id].c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
         if (fd < 0) {
           incomplete.store(true, std::memory_order_relaxed);
@@ -1083,17 +1104,19 @@ IndexStats build_index_v2(const std::string& root_dir,
 
         if (opts.snapshot) {
           raw_sizes[doc_id] = static_cast<uint32_t>(got);
+          auto& bd = block_docs[blk].data;
           if (opts.compress_snapshot) {
             if (opts.line_index) {
-              raw_docs_for_lines[doc_id].assign(fbuf.data(), fbuf.data() + got);
+              auto& rd = raw_block_docs_for_lines[blk].data;
+              rd.insert(rd.end(), fbuf.data(), fbuf.data() + got);
             }
             if (lz4_compress_block(fbuf.data(), got, comp_buf)) {
-              stored_docs[doc_id].swap(comp_buf);
+              bd.insert(bd.end(), comp_buf.begin(), comp_buf.end());
             } else {
-              stored_docs[doc_id].assign(fbuf.data(), fbuf.data() + got);
+              bd.insert(bd.end(), fbuf.data(), fbuf.data() + got);
             }
           } else {
-            stored_docs[doc_id].assign(fbuf.data(), fbuf.data() + got);
+            bd.insert(bd.end(), fbuf.data(), fbuf.data() + got);
           }
         }
 
@@ -1131,6 +1154,13 @@ IndexStats build_index_v2(const std::string& root_dir,
         }
         for (uint32_t w : touched) seen[w] = 0;
         touched.clear();
+      }
+
+      if (opts.snapshot) {
+        block_docs[blk].offs[doc_count] = block_docs[blk].data.size();
+        if (opts.line_index && opts.compress_snapshot) {
+          raw_block_docs_for_lines[blk].offs[doc_count] = raw_block_docs_for_lines[blk].data.size();
+        }
       }
 
       auto& bp = blocks[blk];
@@ -1361,7 +1391,7 @@ IndexStats build_index_v2(const std::string& root_dir,
 
       // Parallel scan over raw snapshot bytes to collect line_ids per candidate trigram.
       // Partition docs into n_threads contiguous ranges so line_ids per range are already sorted!
-      const auto& raw_docs_ref = opts.compress_snapshot ? raw_docs_for_lines : stored_docs;
+      const auto& raw_blocks_ref = opts.compress_snapshot ? raw_block_docs_for_lines : block_docs;
       const uint32_t max_lines_per_trig = std::max<uint32_t>(
           64u, static_cast<uint32_t>(std::min<uint64_t>(total_lines_64, uint64_t{8} * num_files)));
 
@@ -1375,12 +1405,16 @@ IndexStats build_index_v2(const std::string& root_dir,
         std::vector<uint32_t> last_seen(num_cand, UINT32_MAX);
 
         for (uint32_t d = d_start; d < d_end; ++d) {
-          const auto& doc = raw_docs_ref[d];
+          const auto& bd = raw_blocks_ref[d / kBlockDocs];
+          const uint32_t loc = d % kBlockDocs;
+          const uint64_t doc_s = bd.offs[loc];
+          const uint64_t doc_e = bd.offs[loc + 1];
+          const size_t doc_sz = static_cast<size_t>(doc_e - doc_s);
           const uint32_t n_lines = doc_first_line[d + 1] - doc_first_line[d];
-          if (n_lines == 0 || doc.size() < 3) continue;
+          if (n_lines == 0 || doc_sz < 3) continue;
           const uint32_t base_off = doc_first_line[d] + d;
           const uint32_t first_lid = doc_first_line[d];
-          const uint8_t* ptr = doc.data();
+          const uint8_t* ptr = bd.data.data() + doc_s;
           for (uint32_t k = 0; k < n_lines; ++k) {
             const uint32_t s = flat_line_starts[base_off + k];
             const uint32_t e = flat_line_starts[base_off + k + 1] - 1;
@@ -1435,12 +1469,16 @@ IndexStats build_index_v2(const std::string& root_dir,
           std::vector<uint32_t> last_seen(num_sel, UINT32_MAX);
 
           for (uint32_t d = d_start; d < d_end; ++d) {
-            const auto& doc = raw_docs_ref[d];
+            const auto& bd = raw_blocks_ref[d / kBlockDocs];
+            const uint32_t loc = d % kBlockDocs;
+            const uint64_t doc_s = bd.offs[loc];
+            const uint64_t doc_e = bd.offs[loc + 1];
+            const size_t doc_sz = static_cast<size_t>(doc_e - doc_s);
             const uint32_t n_lines = doc_first_line[d + 1] - doc_first_line[d];
-            if (n_lines == 0 || doc.size() < 3) continue;
+            if (n_lines == 0 || doc_sz < 3) continue;
             const uint32_t base_off = doc_first_line[d] + d;
             const uint32_t first_lid = doc_first_line[d];
-            const uint8_t* ptr = doc.data();
+            const uint8_t* ptr = bd.data.data() + doc_s;
             for (uint32_t k = 0; k < n_lines; ++k) {
               const uint32_t s = flat_line_starts[base_off + k];
               const uint32_t e = flat_line_starts[base_off + k + 1] - 1;
@@ -1497,8 +1535,8 @@ IndexStats build_index_v2(const std::string& root_dir,
         }
       }
     }
-    raw_docs_for_lines.clear();
-    raw_docs_for_lines.shrink_to_fit();
+    raw_block_docs_for_lines.clear();
+    raw_block_docs_for_lines.shrink_to_fit();
   }
 
   // Step 4: Pack NUL-terminated file paths
@@ -1552,8 +1590,14 @@ IndexStats build_index_v2(const std::string& root_dir,
     cur = align8(cur + static_cast<uint64_t>(num_files + 1) * sizeof(uint64_t));
     snapshot_offs.reserve(num_files + 1);
     snapshot_offs.push_back(cur);
-    for (uint32_t d = 0; d < num_files; ++d) {
-      snapshot_offs.push_back(snapshot_offs.back() + stored_docs[d].size());
+    for (uint32_t blk = 0; blk < num_blocks; ++blk) {
+      const uint32_t doc_begin = blk * kBlockDocs;
+      const uint32_t doc_end = std::min(num_files, doc_begin + kBlockDocs);
+      const uint32_t doc_count = doc_end - doc_begin;
+      const auto& bd = block_docs[blk];
+      for (uint32_t loc = 0; loc < doc_count; ++loc) {
+        snapshot_offs.push_back(snapshot_offs.back() + (bd.offs[loc + 1] - bd.offs[loc]));
+      }
     }
     cur = align8(snapshot_offs.back());
   }
@@ -1615,9 +1659,11 @@ IndexStats build_index_v2(const std::string& root_dir,
         emit_aligned(raw_sizes.data(), raw_sizes.size() * sizeof(uint32_t));
       }
       emit_aligned(snapshot_offs.data(), snapshot_offs.size() * sizeof(uint64_t));
-      for (const auto& doc : stored_docs) {
-        w.add(doc.data(), doc.size());
-        pos += doc.size();
+      for (const auto& bd : block_docs) {
+        if (!bd.data.empty()) {
+          w.add(bd.data.data(), bd.data.size());
+          pos += bd.data.size();
+        }
       }
       w.pad_to_8(pos);
       pos = align8(pos);

@@ -2681,12 +2681,190 @@ void test_agent_feedback_fixes(const fs::path& tmp_root,
     CHECK(r_ep.stderr_str.find("empty search pattern") != std::string::npos);
   }
 
-  // 9d. `sup --help` documents `-n, --line-number` and `-F, --fixed-strings`
+  // 9d. `sup --help` documents `-n, --line-number`, `-F, --fixed-strings`, `-S`, `-t`, and `-.`
   {
     auto rh = run_proc(sup_bin, {"--help"});
     CHECK(rh.exit_code == 0);
     CHECK(rh.stderr_str.find("-n, --line-number") != std::string::npos);
     CHECK(rh.stderr_str.find("-F, --fixed-strings") != std::string::npos);
+    CHECK(rh.stderr_str.find("-S, --smart-case") != std::string::npos);
+    CHECK(rh.stderr_str.find("-t, --type") != std::string::npos);
+    CHECK(rh.stderr_str.find("-., --hidden") != std::string::npos);
+  }
+}
+
+void test_v040_features(const fs::path& tmp_root,
+                        const std::string& sup_bin,
+                        const std::string& mcp_bin) {
+  std::printf("[test] v0.4.0 features (readOnlyHint, output_mode, type, hidden, batch defaults, Unicode/regex)...\n");
+
+  const fs::path repo = tmp_root / "v040_repo";
+  fs::create_directories(repo);
+  write_text(repo / ".gitignore", "*.log\n!.env.example\n");
+  write_text(repo / ".env.example", "VISIBLE_DOTFILE_TOKEN=1\n");
+  write_text(repo / ".hidden_secret", "HIDDEN_ONLY_TOKEN=1\n");
+  write_text(repo / "ignored.log", "HIDDEN_ONLY_TOKEN=ignored\n");
+  write_text(repo / "src" / "app.ts",
+             "export const SharedToken = 'ts_hit';\n"
+             "export const AlphaSym = 'a';\n"
+             "export const BetaSym = 'b';\n"
+             "export const CafeLabel = 'CAFÉ_ORDER_42';\n");
+  write_text(repo / "src" / "worker.py",
+             "SharedToken = 'py_hit'\n"
+             "AlphaSym = 'py_a'\n"
+             "CamelCaseOnly = 1\n");
+  write_text(repo / "src" / "core.cpp",
+             "// SharedToken in cpp\n"
+             "int value = 12345;\n");
+
+  // 1. CLI: -t / --type, -S / --smart-case, -. / --hidden, negated hidden gitignore, Unicode/regex
+  {
+    auto r_ts = run_proc(sup_bin, {"-t", "ts", "-c", "SharedToken", repo.string()});
+    CHECK(r_ts.exit_code == 0);
+    CHECK_MSG(r_ts.stdout_str == "1\n", "expected 1 ts match, got: " + r_ts.stdout_str);
+
+    auto r_bad_t = run_proc(sup_bin, {"--type=nonexistent_lang", "SharedToken", repo.string()});
+    CHECK(r_bad_t.exit_code == 2);
+
+    // -S smart-case: lowercase matches CamelCaseOnly, mixed case is case-sensitive
+    auto r_sc_lo = run_proc(sup_bin, {"-S", "-c", "camelcaseonly", repo.string()});
+    CHECK(r_sc_lo.exit_code == 0);
+    CHECK(r_sc_lo.stdout_str == "1\n");
+    auto r_sc_hi = run_proc(sup_bin, {"-S", "-c", "Camelcaseonly", repo.string()});
+    CHECK(r_sc_hi.exit_code == 1);
+
+    // Negated hidden file (!.env.example) is searchable by default, while .hidden_secret requires -.
+    auto r_neg = run_proc(sup_bin, {"-c", "VISIBLE_DOTFILE_TOKEN", repo.string()});
+    CHECK_MSG(r_neg.exit_code == 0 && r_neg.stdout_str == "1\n", "negated hidden file should be included");
+
+    auto r_hid_off = run_proc(sup_bin, {"-c", "HIDDEN_ONLY_TOKEN", repo.string()});
+    CHECK(r_hid_off.exit_code == 1);
+
+    auto r_hid_on = run_proc(sup_bin, {"-.", "-c", "HIDDEN_ONLY_TOKEN", repo.string()});
+    CHECK_MSG(r_hid_on.exit_code == 0 && r_hid_on.stdout_str == "1\n",
+              "expected -. to find .hidden_secret without matching ignored.log, got: " + r_hid_on.stdout_str);
+
+    // Unicode case folding + inline (?i) + named group + \p{Nd}
+    auto r_uni = run_proc(sup_bin, {"-i", "-c", "café_order", repo.string()});
+    CHECK_MSG(r_uni.exit_code == 0 && r_uni.stdout_str == "1\n", "Unicode case folding failed");
+
+    auto r_rx = run_proc(sup_bin, {"-c", "(?i)(?P<tag>sharedtoken).*\\p{Nd}+", repo.string()});
+    CHECK(r_rx.exit_code == 1);
+    auto r_rx2 = run_proc(sup_bin, {"-c", "(?i)(?P<tag>cafe_order)_\\p{Nd}+", repo.string()});
+    CHECK(r_rx2.exit_code == 1);
+    auto r_rx3 = run_proc(sup_bin, {"-c", "(?i)(?P<tag>café_order)_\\p{Nd}+", repo.string()});
+    CHECK_MSG(r_rx3.exit_code == 0 && r_rx3.stdout_str == "1\n", "Inline (?i) + named group + \\p{Nd} failed");
+  }
+
+  // 2. MCP: readOnlyHint annotations, output_mode, type, include_hidden, batch defaults & overrides
+  {
+    int to_child[2]{-1, -1};
+    int from_child[2]{-1, -1};
+    CHECK(::pipe(to_child) == 0 && ::pipe(from_child) == 0);
+    pid_t pid = ::fork();
+    CHECK(pid >= 0);
+    if (pid == 0) {
+      ::dup2(to_child[0], STDIN_FILENO);
+      ::dup2(from_child[1], STDOUT_FILENO);
+      ::close(to_child[0]); ::close(to_child[1]);
+      ::close(from_child[0]); ::close(from_child[1]);
+      std::string a1 = repo.string();
+      char* argv[] = {const_cast<char*>(mcp_bin.c_str()), const_cast<char*>(a1.c_str()), nullptr};
+      ::execv(mcp_bin.c_str(), argv);
+      _exit(127);
+    }
+    ::close(to_child[0]);
+    ::close(from_child[1]);
+    FILE* rx = ::fdopen(from_child[0], "r");
+    CHECK(rx != nullptr);
+
+    auto send_raw = [&](const std::string& line) -> splm::json::Value {
+      std::string payload = line + "\n";
+      ssize_t w = ::write(to_child[1], payload.data(), payload.size());
+      CHECK(w == static_cast<ssize_t>(payload.size()));
+      char buf[65536];
+      CHECK(std::fgets(buf, sizeof(buf), rx) != nullptr);
+      auto parsed = splm::json::parse(buf);
+      CHECK(parsed.has_value());
+      return *parsed;
+    };
+
+    auto send_call = [&](int id, const std::string& tool, const std::string& args_json) -> splm::json::Value {
+      return send_raw(R"({"jsonrpc":"2.0","id":)" + std::to_string(id) +
+                      R"(,"method":"tools/call","params":{"name":")" + tool +
+                      R"(","arguments":)" + args_json + "}}");
+    };
+
+    // tools/list: all 4 tools advertise readOnlyHint=true annotations
+    auto r_list = send_raw(R"({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}})");
+    const auto& tools = r_list.get("result")->get("tools")->as_array();
+    CHECK(tools.size() == 4);
+    for (const auto& t : tools) {
+      const auto* ann = t.get("annotations");
+      CHECK_MSG(ann != nullptr && ann->is_object(), "missing annotations on tool");
+      if (ann && ann->is_object()) {
+        CHECK(ann->get("readOnlyHint")->as_bool() == true);
+        CHECK(ann->get("destructiveHint")->as_bool() == false);
+        CHECK(ann->get("idempotentHint")->as_bool() == true);
+        CHECK(ann->get("openWorldHint")->as_bool() == false);
+      }
+    }
+
+    // sup_search with output_mode='files_with_matches' and type='ts'
+    auto r_fwm = send_call(2, "sup_search", R"({"pattern":"SharedToken","type":"ts","output_mode":"files_with_matches"})");
+    CHECK(!r_fwm.get("result")->get("isError")->as_bool());
+    auto p_fwm = *splm::json::parse(r_fwm.get("result")->get("content")->as_array()[0].get("text")->as_string());
+    CHECK(p_fwm.get("output_mode")->as_string() == "files_with_matches");
+    CHECK(p_fwm.get("total_files")->as_int() == 1);
+    CHECK(p_fwm.get("files")->as_array().size() == 1);
+    CHECK(p_fwm.get("files")->as_array()[0].as_string() == "src/app.ts");
+
+    // sup_search with output_mode='count'
+    auto r_cnt = send_call(3, "sup_search", R"({"pattern":"SharedToken","output_mode":"count"})");
+    CHECK(!r_cnt.get("result")->get("isError")->as_bool());
+    auto p_cnt = *splm::json::parse(r_cnt.get("result")->get("content")->as_array()[0].get("text")->as_string());
+    CHECK(p_cnt.get("output_mode")->as_string() == "count");
+    CHECK(p_cnt.get("total_matches")->as_int() == 3);
+    CHECK(p_cnt.get("files")->as_array().size() == 3);
+
+    // sup_search with include_hidden=true finds .hidden_secret but still respects .gitignore (ignored.log)
+    auto r_hid = send_call(4, "sup_search", R"({"pattern":"HIDDEN_ONLY_TOKEN","include_hidden":true})");
+    CHECK(!r_hid.get("result")->get("isError")->as_bool());
+    auto p_hid = *splm::json::parse(r_hid.get("result")->get("content")->as_array()[0].get("text")->as_string());
+    CHECK(p_hid.get("total_matches")->as_int() == 1);
+    CHECK(p_hid.get("files")->as_array()[0].get("path")->as_string() == ".hidden_secret");
+
+    // sup_files with type='py' and include_hidden=true
+    auto r_fpy = send_call(5, "sup_files", R"({"type":"py"})");
+    auto p_fpy = *splm::json::parse(r_fpy.get("result")->get("content")->as_array()[0].get("text")->as_string());
+    CHECK(p_fpy.get("total_files")->as_int() == 1);
+    CHECK(p_fpy.get("files")->as_array()[0].as_string() == "src/worker.py");
+
+    // sup_search_batch with shared batch defaults + plain strings + per-query override!
+    auto r_bdef = send_call(6, "sup_search_batch",
+                            R"({"queries":["AlphaSym",{"pattern":"AlphaSym","type":"py","output_mode":"content"}],)"
+                            R"("type":"ts","output_mode":"files_with_matches"})");
+    CHECK_MSG(!r_bdef.get("result")->get("isError")->as_bool(), "sup_search_batch rejected shared batch defaults!");
+    auto p_bdef = *splm::json::parse(r_bdef.get("result")->get("content")->as_array()[0].get("text")->as_string());
+    const auto& bres = p_bdef.get("results")->as_array();
+    CHECK(bres.size() == 2);
+    // Query 0 inherited type='ts' + output_mode='files_with_matches'
+    CHECK(bres[0].get("output_mode")->as_string() == "files_with_matches");
+    CHECK(bres[0].get("total_files")->as_int() == 1);
+    CHECK(bres[0].get("files")->as_array()[0].as_string() == "src/app.ts");
+    // Query 1 overrode type='py' + output_mode='content'
+    CHECK(bres[1].get("total_files")->as_int() == 1);
+    CHECK(bres[1].get("files")->as_array()[0].get("path")->as_string() == "src/worker.py");
+
+    // Invalid batch-level type fails loudly
+    auto r_bbad = send_call(7, "sup_search_batch", R"({"queries":["AlphaSym"],"type":"not_a_real_lang"})");
+    CHECK(r_bbad.get("result")->get("isError")->as_bool() == true);
+
+    ::close(to_child[1]);
+    std::fclose(rx);
+    int st = 0;
+    ::waitpid(pid, &st, 0);
+    CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
   }
 }
 
@@ -2713,6 +2891,7 @@ int main(int argc, char** argv) {
     test_v030_hardening_regressions(tmp_root, argv[1], argv[2]);
     test_opt_in_telemetry(tmp_root, argv[1], argv[2]);
     test_agent_feedback_fixes(tmp_root, argv[1], argv[2]);
+    test_v040_features(tmp_root, argv[1], argv[2]);
   } catch (const std::exception& e) {
     ++g_failures;
     std::fprintf(stderr, "UNCAUGHT EXCEPTION: %s\n", e.what());

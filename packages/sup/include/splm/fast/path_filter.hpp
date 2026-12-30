@@ -42,6 +42,12 @@ struct GitignoreRule {
   bool has_slash = false;
 };
 
+enum class IgnoreMatch : uint8_t {
+  Unmatched = 0,
+  Ignored = 1,
+  Unignored = 2,
+};
+
 // Immutable, thread-safe hierarchical .gitignore node.
 // Nodes form a parent chain from outermost ancestor (e.g. .git/info/exclude, repo root .gitignore)
 // to innermost directory .gitignore.
@@ -53,10 +59,30 @@ struct GitignoreNode {
 
   // Evaluates whether an entry `(entry_dir_canon, name, is_dir)` is ignored.
   // `entry_dir_canon` is the canonical path of the directory containing `name` (no trailing '/' unless "/").
+  IgnoreMatch match_entry(std::string_view entry_dir_canon,
+                          std::string_view name,
+                          bool is_dir) const noexcept;
   bool is_ignored(std::string_view entry_dir_canon,
                   std::string_view name,
                   bool is_dir) const noexcept;
 };
+
+// Expand a ripgrep-style language type name (e.g. "ts", "py", "cpp", "rust") into glob patterns.
+// Returns false if `type_name` is unrecognized.
+bool expand_type_to_globs(std::string_view type_name, std::vector<std::string>& globs_out);
+
+inline bool should_skip_entry(const std::shared_ptr<const GitignoreNode>& gi,
+                              std::string_view dir_canon,
+                              std::string_view name,
+                              bool is_dir,
+                              bool skip_hidden) noexcept {
+  const IgnoreMatch m = gi ? gi->match_entry(dir_canon, name, is_dir) : IgnoreMatch::Unmatched;
+  if (m == IgnoreMatch::Ignored) return true;
+  if (skip_hidden && !name.empty() && name[0] == '.') {
+    return m != IgnoreMatch::Unignored;
+  }
+  return false;
+}
 
 // Parse gitignore text into a vector of rules (also exposed for unit testing).
 std::vector<GitignoreRule> parse_gitignore_content(std::string_view content);

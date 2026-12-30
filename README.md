@@ -20,9 +20,17 @@ If an AI agent is setting up or using this repository, read [AGENTS.md](AGENTS.m
 
 ## Install
 
-### Install with the shell script (recommended)
+### Install with npm or bun (zero compiler, zero install scripts)
 
-This installs `sup` and `sup-mcp` from [GitHub Releases](https://github.com/neurovariant/Superior/releases) and verifies the SHA-256 checksum.
+```sh
+npm install -g @neurovariant/sup
+# or run directly without a global install:
+npx -y @neurovariant/sup "BlobStore" .
+```
+
+### Install with the shell script
+
+This installs `sup` and `sup-mcp` from [GitHub Releases](https://github.com/neurovariant/Superior/releases), verifies the SHA-256 checksum and binary compatibility before replacing any existing install, and updates atomically.
 
 ```sh
 curl -fsSL https://github.com/neurovariant/Superior/releases/latest/download/install.sh | sh
@@ -72,12 +80,14 @@ By default, bare `sup mcp` restricts access to the current working directory.
 
 ### Setup commands
 
-For user-level global configs, pass `--allow-any` or explicit repository paths because some harnesses start MCP servers outside your project directory.
+For user-level global configs, pass `--allow-any` or explicit repository paths because some harnesses start MCP servers outside your project directory. All `sup-mcp` tools advertise `readOnlyHint: true` for automatic read-only approval in MCP clients like Codex CLI.
 
 **Claude Code:**
 
 ```sh
 claude mcp add superior -- sup mcp --allow-any
+# Or zero-install via npx:
+claude mcp add superior -- npx -y @neurovariant/sup mcp --allow-any
 ```
 
 **Codex CLI:**
@@ -98,7 +108,7 @@ gemini mcp add -s user superior sup mcp --allow-any
 opencode mcp add --global superior -- sup mcp --allow-any
 ```
 
-**Cursor, Antigravity, Windsurf, or generic `mcpServers` JSON config:**
+**Cursor, Antigravity, Windsurf, Claude Desktop, VS Code, Cline, Zed, or generic `mcpServers` JSON config:**
 
 ```json
 {
@@ -111,14 +121,29 @@ opencode mcp add --global superior -- sup mcp --allow-any
 }
 ```
 
+Or zero-install via `npx` (no pre-installed binary required):
+
+```json
+{
+  "mcpServers": {
+    "superior": {
+      "command": "npx",
+      "args": ["-y", "@neurovariant/sup", "mcp", "--allow-any"]
+    }
+  }
+}
+```
+
+For copy-paste `AGENTS.md` / `CLAUDE.md` prompt guidance, per-harness sandbox templates, and the optional non-blocking Claude Code `PreToolUse` hint hook, see [integrations/README.md](integrations/README.md).
+
 ### When to use each MCP tool
 
 | Tool | Use it when | Notes |
 |---|---|---|
-| `sup_search_batch` | You need 2 to 25 searches at once. | Runs all queries in one round-trip, even across different workspaces. Prefer this over repeated `sup_search` calls. |
-| `sup_search` | You need 1 code search. | Returns matches grouped by file (`files: [{path, count, matches}]`), `top_files`, and `next_offset` pagination. |
-| `sup_files` | You need to list or filter workspace files. | Accepts `path` and `glob` filters and applies ignore rules automatically. |
-| `sup_index_status` | You want index metrics, `allowed_roots`, or a manual `rebuild: true`. | Do not call this before normal searches. Snapshots build and update automatically. |
+| `sup_search_batch` | You need 2 to 25 searches at once. | Runs all queries in one round-trip, even across different workspaces. Accepts plain strings or objects, plus shared batch `type`, `glob`, `path`, and `output_mode` defaults. Prefer this over repeated `sup_search` calls. |
+| `sup_search` | You need 1 code search. | Supports `output_mode` (`"content"`, `"files_with_matches"`, or `"count"`), 29 language `type` filters, `include_hidden`, Unicode `\p{...}` / case folding, `top_files`, and `next_offset` pagination. |
+| `sup_files` | You need to list or filter workspace files. | Accepts `path`, `glob`, `type`, and `include_hidden` filters and applies ignore rules automatically. |
+| `sup_index_status` | You want index metrics, `allowed_roots`, or a manual `rebuild: true`. | Do not call this before normal searches. Snapshots build automatically and verify file freshness with zero staleness on every query. |
 
 ## Use the `sup` CLI
 
@@ -128,6 +153,10 @@ opencode mcp add --global superior -- sup mcp --allow-any
 # Search a directory (applies gitignore rules automatically)
 sup "BlobStore" packages/sup
 sup -n "BlobStore|LayerStore" packages/sup
+
+# Filter by language type (-t) or smart-case (-S), or include dotfiles (-.)
+sup -t cpp -S "blobstore" packages/sup
+sup -. "workflow" .github
 
 # Search a literal string containing regex metacharacters
 sup -F "foo(bar)" packages/sup
@@ -146,7 +175,7 @@ sup index packages/sup repo.idx
 sup -c -I repo.idx "BlobStore"
 
 # List non-ignored files
-sup --files -g "*.cpp" packages/sup
+sup --files -t cpp packages/sup
 ```
 
 To include ignored and hidden files, pass `--no-ignore`.

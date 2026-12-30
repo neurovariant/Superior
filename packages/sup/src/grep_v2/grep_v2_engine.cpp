@@ -90,7 +90,31 @@ const char* out_code(OutputMode o) noexcept {
 }
 
 inline bool is_binary_prefix(const uint8_t* buf, size_t len) noexcept {
-  return std::memchr(buf, 0, std::min<size_t>(len, 4096)) != nullptr;
+  return std::memchr(buf, 0, std::min<size_t>(len, 65536)) != nullptr;
+}
+
+inline bool has_non_ascii_byte(std::string_view s) noexcept {
+  for (unsigned char c : s) {
+    if (c >= 128) return true;
+  }
+  return false;
+}
+
+inline std::string escape_literal_as_regex(std::string_view s) {
+  std::string out;
+  out.reserve(s.size() + 8);
+  for (char ch : s) {
+    switch (ch) {
+      case '\\': case '.': case '^': case '$': case '*': case '+': case '?':
+      case '(': case ')': case '[': case ']': case '{': case '}': case '|':
+        out.push_back('\\');
+        break;
+      default:
+        break;
+    }
+    out.push_back(ch);
+  }
+  return out;
 }
 
 inline bool is_word_byte(uint8_t c) noexcept {
@@ -476,17 +500,20 @@ struct PreparedQuery {
   PreparedQuery(const std::string& pattern, const GrepV2Options& opts, ScanSchedule sched,
                 std::shared_ptr<const splm::fast::detail::Regex> existing_rx = nullptr)
       : raw_pattern(pattern), scan_sched(sched) {
-    if (opts.regex) {
+    const bool unicode_ci_literal = !opts.regex && !opts.pcre && opts.case_insensitive && has_non_ascii_byte(pattern);
+    if (opts.regex || unicode_ci_literal) {
+      const std::string base_pat = unicode_ci_literal ? escape_literal_as_regex(pattern) : pattern;
       const std::string rx_pat = opts.word_regexp
-          ? ("(?:^|[^A-Za-z0-9_])(?:" + pattern + ")(?:$|[^A-Za-z0-9_])")
-          : pattern;
+          ? ("(?:^|[^A-Za-z0-9_])(?:" + base_pat + ")(?:$|[^A-Za-z0-9_])")
+          : base_pat;
       regex = existing_rx
           ? std::move(existing_rx)
           : std::make_shared<splm::fast::detail::Regex>(rx_pat, opts.case_insensitive, opts.pcre);
       rx_anchors.reserve(regex->anchors().size());
+      const bool rx_ci = opts.case_insensitive || regex->is_case_insensitive();
       for (const auto& s : regex->anchors()) {
         rx_anchors.push_back(detail::PreparedAnchors::make(
-            reinterpret_cast<const uint8_t*>(s.data()), s.size(), opts.case_insensitive));
+            reinterpret_cast<const uint8_t*>(s.data()), s.size(), rx_ci));
       }
     } else {
       literal_anchors = detail::PreparedAnchors::make(
@@ -1545,11 +1572,13 @@ GrepV2Stats run_streaming_impl(const std::string& root_dir,
   }
 
   std::shared_ptr<const splm::fast::detail::Regex> rx;
-  if (opts.regex) {
+  const bool unicode_ci_literal = !opts.regex && !opts.pcre && opts.case_insensitive && has_non_ascii_byte(pattern);
+  if (opts.regex || unicode_ci_literal) {
+    const std::string base_pat = unicode_ci_literal ? escape_literal_as_regex(pattern) : pattern;
     const std::string rx_pat = opts.word_regexp
-        ? (opts.pcre ? ("\\b(?:" + pattern + ")\\b")
-                     : ("(?:^|[^A-Za-z0-9_])(?:" + pattern + ")(?:$|[^A-Za-z0-9_])"))
-        : pattern;
+        ? (opts.pcre ? ("\\b(?:" + base_pat + ")\\b")
+                     : ("(?:^|[^A-Za-z0-9_])(?:" + base_pat + ")(?:$|[^A-Za-z0-9_])"))
+        : base_pat;
     rx = std::make_shared<splm::fast::detail::Regex>(rx_pat, opts.case_insensitive, opts.pcre);
   }
 
@@ -1789,9 +1818,9 @@ GrepV2Stats run_streaming_impl(const std::string& root_dir,
                 if (use_gitignore && !task.is_root) {
                   present_mask |= splm::fast::ignore_file_mask(std::string_view(name, name_len));
                 }
-                if (skip_hidden) continue;
                 if (name_len == 1 || (name_len == 2 && name[1] == '.')) continue;
                 if (name_len == 4 && std::memcmp(name, ".git", 4) == 0) continue;
+                if (skip_hidden && !use_gitignore) continue;
               }
               if (otype == VDIR || otype == VREG) {
                 const uint32_t off = static_cast<uint32_t>(name_pool.size());
@@ -1812,7 +1841,7 @@ GrepV2Stats run_streaming_impl(const std::string& root_dir,
             const size_t name_len = re.len;
             const std::string_view name_sv(name, name_len);
             if (re.is_dir) {
-              if (cur_gi && cur_gi->is_ignored(task.canon, name_sv, true)) continue;
+              if (splm::fast::should_skip_entry(cur_gi, task.canon, name_sv, true, skip_hidden)) continue;
               std::string child_rel;
               if (!glob_filter.empty()) {
                 child_rel = join_rel(task.rel_prefix, name, name_len);
@@ -1833,7 +1862,7 @@ GrepV2Stats run_streaming_impl(const std::string& root_dir,
               cur_subdirs.push_back({sfd, std::move(sub), std::move(child_canon),
                                      std::move(child_rel), cur_gi, false});
             } else {
-              if (cur_gi && cur_gi->is_ignored(task.canon, name_sv, false)) continue;
+              if (splm::fast::should_skip_entry(cur_gi, task.canon, name_sv, false, skip_hidden)) continue;
               if (!glob_filter.empty()) {
                 std::string entry_rel = join_rel(task.rel_prefix, name, name_len);
                 if (!glob_filter.match_file(entry_rel, name_sv)) continue;
@@ -1893,9 +1922,9 @@ GrepV2Stats run_streaming_impl(const std::string& root_dir,
                 if (use_gitignore && !task.is_root) {
                   present_mask |= splm::fast::ignore_file_mask(std::string_view(name, name_len));
                 }
-                if (skip_hidden) continue;
                 if (name_len == 1 || (name_len == 2 && name[1] == '.')) continue;
                 if (name_len == 4 && std::memcmp(name, ".git", 4) == 0) continue;
+                if (skip_hidden && !use_gitignore) continue;
               }
               bool is_dir = (ent->d_type == DT_DIR);
               bool is_reg = (ent->d_type == DT_REG);
@@ -1924,7 +1953,7 @@ GrepV2Stats run_streaming_impl(const std::string& root_dir,
               const size_t name_len = re.len;
               const std::string_view name_sv(name, name_len);
               if (re.is_dir) {
-                if (cur_gi && cur_gi->is_ignored(task.canon, name_sv, true)) continue;
+                if (splm::fast::should_skip_entry(cur_gi, task.canon, name_sv, true, skip_hidden)) continue;
                 std::string child_rel;
                 if (!glob_filter.empty()) {
                   child_rel = join_rel(task.rel_prefix, name, name_len);
@@ -1938,7 +1967,7 @@ GrepV2Stats run_streaming_impl(const std::string& root_dir,
                 local_stack.push_back({-1, std::move(sub), std::move(child_canon),
                                        std::move(child_rel), cur_gi, false});
               } else {
-                if (cur_gi && cur_gi->is_ignored(task.canon, name_sv, false)) continue;
+                if (splm::fast::should_skip_entry(cur_gi, task.canon, name_sv, false, skip_hidden)) continue;
                 if (!glob_filter.empty()) {
                   std::string entry_rel = join_rel(task.rel_prefix, name, name_len);
                   if (!glob_filter.match_file(entry_rel, name_sv)) continue;
@@ -2056,11 +2085,13 @@ GrepV2Stats run_indexed_impl(const detail::IndexV2Reader& reader,
 
   // Prepare regex once if needed so both telemetry probe & execution share it.
   std::shared_ptr<const splm::fast::detail::Regex> rx;
-  if (opts.regex) {
+  const bool unicode_ci_literal = !opts.regex && !opts.pcre && opts.case_insensitive && has_non_ascii_byte(pattern);
+  if (opts.regex || unicode_ci_literal) {
+    const std::string base_pat = unicode_ci_literal ? escape_literal_as_regex(pattern) : pattern;
     const std::string rx_pat = opts.word_regexp
-        ? (opts.pcre ? ("\\b(?:" + pattern + ")\\b")
-                     : ("(?:^|[^A-Za-z0-9_])(?:" + pattern + ")(?:$|[^A-Za-z0-9_])"))
-        : pattern;
+        ? (opts.pcre ? ("\\b(?:" + base_pat + ")\\b")
+                     : ("(?:^|[^A-Za-z0-9_])(?:" + base_pat + ")(?:$|[^A-Za-z0-9_])"))
+        : base_pat;
     rx = std::make_shared<splm::fast::detail::Regex>(rx_pat, opts.case_insensitive, opts.pcre);
   }
 
@@ -2652,9 +2683,9 @@ size_t list_files_v2_streaming(const std::string& root_dir,
                 if (use_gitignore && !task.is_root) {
                   present_mask |= splm::fast::ignore_file_mask(std::string_view(name, name_len));
                 }
-                if (skip_hidden) continue;
                 if (name_len == 1 || (name_len == 2 && name[1] == '.')) continue;
                 if (name_len == 4 && std::memcmp(name, ".git", 4) == 0) continue;
+                if (skip_hidden && !use_gitignore) continue;
               }
               if (otype == VDIR || otype == VREG) {
                 const uint32_t off = static_cast<uint32_t>(name_pool.size());
@@ -2675,7 +2706,7 @@ size_t list_files_v2_streaming(const std::string& root_dir,
             const size_t name_len = re.len;
             const std::string_view name_sv(name, name_len);
             if (re.is_dir) {
-              if (cur_gi && cur_gi->is_ignored(task.canon, name_sv, true)) continue;
+              if (splm::fast::should_skip_entry(cur_gi, task.canon, name_sv, true, skip_hidden)) continue;
               std::string child_rel;
               if (!glob_filter.empty()) {
                 child_rel = join_rel(task.rel_prefix, name, name_len);
@@ -2696,7 +2727,7 @@ size_t list_files_v2_streaming(const std::string& root_dir,
               local_stack.push_back({sfd, std::move(sub), std::move(child_canon),
                                      std::move(child_rel), cur_gi, false});
             } else {
-              if (cur_gi && cur_gi->is_ignored(task.canon, name_sv, false)) continue;
+              if (splm::fast::should_skip_entry(cur_gi, task.canon, name_sv, false, skip_hidden)) continue;
               if (!glob_filter.empty()) {
                 std::string entry_rel = join_rel(task.rel_prefix, name, name_len);
                 if (!glob_filter.match_file(entry_rel, name_sv)) continue;
@@ -2734,9 +2765,9 @@ size_t list_files_v2_streaming(const std::string& root_dir,
                 if (use_gitignore && !task.is_root) {
                   present_mask |= splm::fast::ignore_file_mask(std::string_view(name, name_len));
                 }
-                if (skip_hidden) continue;
                 if (name_len == 1 || (name_len == 2 && name[1] == '.')) continue;
                 if (name_len == 4 && std::memcmp(name, ".git", 4) == 0) continue;
+                if (skip_hidden && !use_gitignore) continue;
               }
               bool is_dir = (ent->d_type == DT_DIR);
               bool is_reg = (ent->d_type == DT_REG);
@@ -2764,7 +2795,7 @@ size_t list_files_v2_streaming(const std::string& root_dir,
               const size_t name_len = re.len;
               const std::string_view name_sv(name, name_len);
               if (re.is_dir) {
-                if (cur_gi && cur_gi->is_ignored(task.canon, name_sv, true)) continue;
+                if (splm::fast::should_skip_entry(cur_gi, task.canon, name_sv, true, skip_hidden)) continue;
                 std::string child_rel;
                 if (!glob_filter.empty()) {
                   child_rel = join_rel(task.rel_prefix, name, name_len);
@@ -2778,7 +2809,7 @@ size_t list_files_v2_streaming(const std::string& root_dir,
                 local_stack.push_back({-1, std::move(sub), std::move(child_canon),
                                        std::move(child_rel), cur_gi, false});
               } else {
-                if (cur_gi && cur_gi->is_ignored(task.canon, name_sv, false)) continue;
+                if (splm::fast::should_skip_entry(cur_gi, task.canon, name_sv, false, skip_hidden)) continue;
                 if (!glob_filter.empty()) {
                   std::string entry_rel = join_rel(task.rel_prefix, name, name_len);
                   if (!glob_filter.match_file(entry_rel, name_sv)) continue;

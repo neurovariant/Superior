@@ -187,17 +187,20 @@ void usage(const char* argv0) {
       "  %s serve [args...]\n"
       "  %s telemetry [on|off|status|reset]\n\n"
       "Flags:\n"
-      "  -i, --ignore-case          Case-insensitive search\n"
+      "  -i, --ignore-case          Case-insensitive search (with Unicode case folding)\n"
+      "  -S, --smart-case           Case-insensitive unless pattern has uppercase ASCII\n"
       "  -w, --word-regexp          Whole-word boundary matching\n"
       "  -F, --fixed-strings        Treat pattern as a literal string (disable regex)\n"
       "  -E, --regex / -P, --pcre2  Regular expression (default) / PCRE2 pattern\n"
       "  -n, --line-number          Show 1-based line numbers (enabled by default)\n"
       "  -g, --glob <glob>          Include/exclude glob (repeatable, '!' excludes)\n"
+      "  -t, --type <type>          Language type filter (e.g. ts, py, cpp, rust, go)\n"
       "  -C/-A/-B <N>               Show N context lines (around / after / before)\n"
       "  -c, --count [--per-file]   Print match count (or sorted path:count per file)\n"
       "  -l, --files-with-matches   Print only matching filenames\n"
       "  -m <N> / --max-matches <N> Cap matches per file / globally\n"
       "  --json                     Structured JSON output\n"
+      "  -., --hidden               Include hidden dotfiles (still respects ignore files)\n"
       "  --no-ignore                Disable ignore files and search hidden files\n"
       "  -j <N>                     Number of worker threads\n"
       "  -V, --version              Print version\n"
@@ -657,6 +660,7 @@ int main(int argc, char** argv) try {
   bool per_file = false;
   bool json_mode = false;
   bool fixed_strings = false;
+  bool smart_case = false;
   bool max_matches_set = false;
   bool max_line_chars_set = false;
   int micro_iters = 200;
@@ -683,11 +687,22 @@ int main(int argc, char** argv) try {
       else if (a == "--regex") { fixed_strings = false; opts.regex = true; }
       else if (a == "--pcre2") { fixed_strings = false; opts.regex = true; opts.pcre = true; }
       else if (a == "--ignore-case") opts.case_insensitive = true;
+      else if (a == "--smart-case") smart_case = true;
       else if (a == "--word-regexp") opts.word_regexp = true;
       else if (a == "--count") opts.count_only = true;
       else if (a == "--files-with-matches") opts.files_only = true;
       else if (a == "--line-number") { /* no-op: sup always emits line numbers */ }
+      else if (a == "--hidden") { opts.skip_hidden = false; }
       else if (a == "--no-ignore") { opts.skip_hidden = false; opts.no_ignore = true; }
+      else if (a == "--type") {
+        const std::string tn = require_arg(i, argc, argv, "--type");
+        if (!fast::expand_type_to_globs(tn, opts.globs))
+          throw std::invalid_argument("Unknown file type: " + tn);
+      } else if (a.rfind("--type=", 0) == 0) {
+        const std::string tn = a.substr(7);
+        if (!fast::expand_type_to_globs(tn, opts.globs))
+          throw std::invalid_argument("Unknown file type: " + tn);
+      }
       else if (a == "--stats") stats_only = true;
       else if (a == "--explain") explain = true;
       else if (a == "--policy-weights") opts.policy_weights_path = require_arg(i, argc, argv, "--policy-weights");
@@ -758,6 +773,8 @@ int main(int argc, char** argv) try {
           case 'E': fixed_strings = false; opts.regex = true; break;
           case 'P': fixed_strings = false; opts.regex = true; opts.pcre = true; break;
           case 'i': opts.case_insensitive = true; break;
+          case 'S': smart_case = true; break;
+          case '.': opts.skip_hidden = false; break;
           case 'w': opts.word_regexp = true; break;
           case 'c': opts.count_only = true; break;
           case 'l': opts.files_only = true; break;
@@ -765,6 +782,13 @@ int main(int argc, char** argv) try {
           case 'V': std::printf("sup %s\n", SUP_VERSION); return 0;
           case 'h': usage(argv[0]); return 0;
           case 'g': opts.globs.push_back(rest_or_next("-g")); k = a.size(); break;
+          case 't': {
+            const std::string tn = rest_or_next("-t");
+            if (!fast::expand_type_to_globs(tn, opts.globs))
+              throw std::invalid_argument("Unknown file type: " + tn);
+            k = a.size();
+            break;
+          }
           case 'C': {
             const uint32_t n = static_cast<uint32_t>(parse_nonneg_int(rest_or_next("-C"), "-C"));
             opts.before_context = n;
@@ -924,6 +948,13 @@ int main(int argc, char** argv) try {
   }
 
   const std::string pattern = pos[0];
+  if (smart_case && !opts.case_insensitive) {
+    bool has_upper = false;
+    for (unsigned char ch : pattern) {
+      if (ch >= 'A' && ch <= 'Z') { has_upper = true; break; }
+    }
+    if (!has_upper) opts.case_insensitive = true;
+  }
   if (pattern.empty()) {
     std::fprintf(stderr,
                  "sup: empty search pattern (use -E '.*' to match all lines, or 'sup --files' to list files)\n");
@@ -933,7 +964,10 @@ int main(int argc, char** argv) try {
   // on the zero-overhead NEON/AVX2 SIMD literal path unless -E/-P is explicitly forced.
   bool auto_regex = false;
   if (!fixed_strings && !opts.pcre) {
-    if (has_regex_metachar(pattern)) {
+    if (pattern.find('\n') != std::string::npos) {
+      // Keep regex enabled so single-line validation reports exit 2 consistently with sup-mcp.
+      opts.regex = true;
+    } else if (has_regex_metachar(pattern)) {
       if (!opts.regex) auto_regex = true;
       opts.regex = true;
     } else if (opts.regex) {

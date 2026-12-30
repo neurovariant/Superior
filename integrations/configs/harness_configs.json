@@ -1,0 +1,176 @@
+{
+  "schema_version": 2,
+  "target_sup_version": "0.4.0",
+  "npx_zero_install_mcp_json": {
+    "mcpServers": {
+      "superior": {
+        "command": "npx",
+        "args": ["-y", "@neurovariant/sup", "mcp", "/abs/path/to/repo"]
+      }
+    }
+  },
+  "sandbox_default_note": "Prefer explicit repository root(s) (`sup mcp /abs/path/to/repo`) over `--allow-any`. Use `--allow-any` only for user-level global configs that span arbitrary workspaces. Replace `sup` with an absolute path (for example `/opt/homebrew/bin/sup` or `~/.local/bin/sup`) if your harness does not inherit PATH.",
+  "harnesses": {
+    "claude_code": {
+      "verified_on_host": true,
+      "integration_type": "mcp_plus_guidance_and_optional_nonblocking_hook",
+      "native_search_tool": "Grep, Glob (bundled ripgrep)",
+      "cli_register_scoped": "claude mcp add superior -- sup mcp /abs/path/to/repo",
+      "cli_register_global": "claude mcp add -s user superior -- sup mcp --allow-any",
+      "optional_pretooluse_hook": {
+        "hooks": {
+          "PreToolUse": [
+            {
+              "matcher": "Grep",
+              "hooks": [
+                {
+                  "type": "command",
+                  "command": "python3 /abs/path/to/Superior/integrations/claude-pretooluse-sup-hint.py",
+                  "timeout": 2
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    "codex": {
+      "verified_on_host": true,
+      "integration_type": "mcp_plus_guidance",
+      "native_search_tool": "none (uses shell exec_command)",
+      "cli_register_scoped": "codex mcp add superior -- sup mcp /abs/path/to/repo",
+      "cli_register_global": "codex mcp add superior -- sup mcp --allow-any",
+      "toml_snippet": "[mcp_servers.superior]\ncommand = \"sup\"\nargs = [\"mcp\", \"/abs/path/to/repo\"]",
+      "legacy_v033_toml_snippet": "[mcp_servers.superior]\ncommand = \"sup\"\nargs = [\"mcp\", \"/abs/path/to/repo\"]\n\n[mcp_servers.superior.tools.sup_search]\napproval_mode = \"approve\"\n\n[mcp_servers.superior.tools.sup_search_batch]\napproval_mode = \"approve\"\n\n[mcp_servers.superior.tools.sup_files]\napproval_mode = \"approve\"",
+      "live_verification_note": "Superior 0.4.0 advertises MCP readOnlyHint=true annotations on all sup-mcp tools so Codex auto-approves read-only searches under default approval policy. Older sup-mcp <= 0.3.3 builds omit readOnlyHint and need the legacy_v033_toml_snippet per-tool approval_mode overrides."
+    },
+    "gemini_cli": {
+      "verified_on_host": true,
+      "integration_type": "mcp_plus_guidance",
+      "cli_register_scoped": "gemini mcp add superior sup mcp /abs/path/to/repo",
+      "cli_register_global": "gemini mcp add -s user superior sup mcp --allow-any"
+    },
+    "opencode": {
+      "verified_on_host": true,
+      "integration_type": "mcp_plus_guidance",
+      "native_search_tool": "grep, glob",
+      "cli_register_scoped": "opencode mcp add superior -- sup mcp /abs/path/to/repo",
+      "cli_register_global": "opencode mcp add --global superior -- sup mcp --allow-any"
+    },
+    "antigravity": {
+      "verified_on_host": true,
+      "integration_type": "mcp_plus_guidance",
+      "mcp_json": {
+        "mcpServers": {
+          "superior": {
+            "command": "sup",
+            "args": ["mcp", "/abs/path/to/repo"]
+          }
+        }
+      }
+    },
+    "grok": {
+      "verified_on_host": true,
+      "integration_type": "mcp_plus_guidance",
+      "native_search_tool": "grep_search (ripgrep), list_dir",
+      "cli_register_scoped": "grok mcp add superior -- sup mcp /abs/path/to/repo"
+    },
+    "hermes_agent": {
+      "verified_on_host": true,
+      "integration_type": "mcp_plus_guidance",
+      "native_search_tool": "search_files (rg)",
+      "cli_register_scoped": "hermes mcp add superior -- sup mcp /abs/path/to/repo"
+    },
+    "cursor": {
+      "verified_on_host": false,
+      "integration_type": "mcp_plus_guidance",
+      "config_path": ".cursor/mcp.json or ~/.cursor/mcp.json",
+      "mcp_json": {
+        "mcpServers": {
+          "superior": {
+            "command": "sup",
+            "args": ["mcp", "/abs/path/to/repo"]
+          }
+        }
+      }
+    },
+    "windsurf": {
+      "verified_on_host": false,
+      "integration_type": "mcp_plus_guidance",
+      "config_path": "~/.codeium/windsurf/mcp_config.json",
+      "mcp_json": {
+        "mcpServers": {
+          "superior": {
+            "command": "sup",
+            "args": ["mcp", "/abs/path/to/repo"]
+          }
+        }
+      }
+    },
+    "github_copilot": {
+      "verified_on_host": false,
+      "integration_type": "mcp_plus_guidance",
+      "config_path": ".vscode/mcp.json or ~/.copilot/mcp-config.json",
+      "mcp_json": {
+        "servers": {
+          "superior": {
+            "type": "stdio",
+            "command": "npx",
+            "args": ["-y", "@neurovariant/sup", "mcp", "/abs/path/to/repo"]
+          }
+        }
+      }
+    },
+    "claude_desktop": {
+      "verified_on_host": false,
+      "integration_type": "mcp_plus_guidance",
+      "config_path": "~/Library/Application Support/Claude/claude_desktop_config.json",
+      "mcp_json": {
+        "mcpServers": {
+          "superior": {
+            "command": "npx",
+            "args": ["-y", "@neurovariant/sup", "mcp", "/abs/path/to/repo"]
+          }
+        }
+      }
+    },
+    "cline_roo": {
+      "verified_on_host": false,
+      "integration_type": "mcp_plus_guidance",
+      "config_path": "cline_mcp_settings.json",
+      "mcp_json": {
+        "mcpServers": {
+          "superior": {
+            "command": "npx",
+            "args": ["-y", "@neurovariant/sup", "mcp", "/abs/path/to/repo"]
+          }
+        }
+      }
+    },
+    "zed": {
+      "verified_on_host": false,
+      "integration_type": "mcp_plus_guidance",
+      "config_path": "~/.config/zed/settings.json",
+      "mcp_json": {
+        "context_servers": {
+          "superior": {
+            "command": {
+              "path": "sup",
+              "args": ["mcp", "/abs/path/to/repo"]
+            }
+          }
+        }
+      }
+    },
+    "kiro": {
+      "verified_on_host": false,
+      "integration_type": "mcp_plus_guidance",
+      "config_path": "~/.kiro/settings/mcp.json"
+    },
+    "fx": {
+      "verified_on_host": false,
+      "integration_type": "mcp_plus_guidance",
+      "config_path": "~/.fx/mcp.json"
+    }
+  }
+}

@@ -660,9 +660,9 @@ std::vector<std::string> deduplicate_paths(const std::vector<std::string>& paths
   return out;
 }
 
-bool GitignoreNode::is_ignored(std::string_view entry_dir_canon,
-                               std::string_view name,
-                               bool is_dir) const noexcept {
+IgnoreMatch GitignoreNode::match_entry(std::string_view entry_dir_canon,
+                                       std::string_view name,
+                                       bool is_dir) const noexcept {
   // Collect chain from innermost to outermost on stack (zero heap alloc for <= 64 depth)
   std::array<const GitignoreNode*, 64> stack_chain{};
   size_t count = 0;
@@ -686,7 +686,7 @@ bool GitignoreNode::is_ignored(std::string_view entry_dir_canon,
     return heap_chain.empty() ? stack_chain[idx] : heap_chain[idx];
   };
 
-  bool ignored = false;
+  IgnoreMatch state = IgnoreMatch::Unmatched;
   // Reusable stack buffer for rel_path to avoid heap allocation on the hot path
   char rel_stack[512];
   std::string rel_heap;
@@ -740,10 +740,6 @@ bool GitignoreNode::is_ignored(std::string_view entry_dir_canon,
 
     for (const auto& rule : node->rules) {
       if (rule.dir_only && !is_dir) continue;
-      // Short-circuit: a non-negated rule cannot change already-ignored state,
-      // and a negated rule cannot change already-not-ignored state.
-      if (rule.negated != ignored) continue;
-
       bool matched = false;
       if (!rule.anchored) {
         matched = glob_match(rule.pattern, name);
@@ -751,11 +747,66 @@ bool GitignoreNode::is_ignored(std::string_view entry_dir_canon,
         matched = glob_match(rule.pattern, get_rel_path());
       }
       if (matched) {
-        ignored = !rule.negated;
+        state = rule.negated ? IgnoreMatch::Unignored : IgnoreMatch::Ignored;
       }
     }
   }
-  return ignored;
+  return state;
+}
+
+bool GitignoreNode::is_ignored(std::string_view entry_dir_canon,
+                               std::string_view name,
+                               bool is_dir) const noexcept {
+  return match_entry(entry_dir_canon, name, is_dir) == IgnoreMatch::Ignored;
+}
+
+bool expand_type_to_globs(std::string_view type_name, std::vector<std::string>& globs_out) {
+  struct TypeDef {
+    std::string_view name;
+    std::initializer_list<const char*> globs;
+  };
+  static const TypeDef kTypes[] = {
+      {"ts", {"*.ts", "*.tsx", "*.mts", "*.cts"}},
+      {"js", {"*.js", "*.jsx", "*.mjs", "*.cjs"}},
+      {"py", {"*.py", "*.pyi"}},
+      {"python", {"*.py", "*.pyi"}},
+      {"cpp", {"*.cpp", "*.cc", "*.cxx", "*.hpp", "*.hh", "*.hxx", "*.h", "*.inl", "*.inc"}},
+      {"c", {"*.c", "*.h"}},
+      {"rust", {"*.rs"}},
+      {"rs", {"*.rs"}},
+      {"go", {"*.go"}},
+      {"java", {"*.java"}},
+      {"kt", {"*.kt", "*.kts"}},
+      {"kotlin", {"*.kt", "*.kts"}},
+      {"swift", {"*.swift"}},
+      {"rb", {"*.rb", "*.rake"}},
+      {"ruby", {"*.rb", "*.rake"}},
+      {"php", {"*.php"}},
+      {"sh", {"*.sh", "*.bash", "*.zsh"}},
+      {"md", {"*.md", "*.mdx", "*.markdown"}},
+      {"markdown", {"*.md", "*.mdx", "*.markdown"}},
+      {"json", {"*.json", "*.jsonc", "*.jsonl"}},
+      {"yaml", {"*.yml", "*.yaml"}},
+      {"toml", {"*.toml"}},
+      {"html", {"*.html", "*.htm"}},
+      {"css", {"*.css", "*.scss", "*.sass", "*.less"}},
+      {"sql", {"*.sql"}},
+      {"xml", {"*.xml", "*.xsd", "*.svg"}},
+      {"zig", {"*.zig"}},
+      {"cmake", {"CMakeLists.txt", "*.cmake"}},
+      {"proto", {"*.proto"}},
+  };
+  std::string lower(type_name);
+  for (char& ch : lower) {
+    if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch | 0x20);
+  }
+  for (const auto& td : kTypes) {
+    if (td.name == lower) {
+      for (const char* g : td.globs) globs_out.emplace_back(g);
+      return true;
+    }
+  }
+  return false;
 }
 
 std::shared_ptr<const GitignoreNode> load_root_gitignore(
