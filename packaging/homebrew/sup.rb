@@ -1,8 +1,8 @@
 class Sup < Formula
   desc "NEON/AVX2, AOT trigram, MCP & layered Git code search suite"
   homepage "https://github.com/neurovariant/Superior"
-  url "https://github.com/neurovariant/Superior/releases/download/v0.4.0/superior-v0.4.0-src.tar.gz"
-  sha256 "010b3d96ad3470e49d90afcba78e408686bf314f31d8518acedf61ba68a96a5c"
+  url "https://github.com/neurovariant/Superior/archive/refs/tags/v0.4.1.tar.gz"
+  sha256 "8a741a1a6300a318f93d61f4110135085bbc21db88fbe41547eabaa6f2e2dbac"
   license "MIT"
   head "https://github.com/neurovariant/Superior.git", branch: "main"
 
@@ -23,27 +23,21 @@ class Sup < Formula
   def install
     args = std_cmake_args + [
       "-DCMAKE_BUILD_TYPE=Release",
+      "-DSUP_AUTO_INDEX=ON",
       "-DSUP_HTTPLIB_INCLUDE_DIR=#{Formula["cpp-httplib"].opt_include}",
       "-DSUP_JSON_INCLUDE_DIR=#{Formula["nlohmann-json"].opt_include}",
       "-DSUP_DOCTEST_INCLUDE_DIR=#{Formula["doctest"].opt_include}",
     ]
-    # The original v0.4.0 archive predates managed indexes and the rg shim.
-    managed = (buildpath/"packaging/homebrew/rg").exist?
-    args << "-DSUP_AUTO_INDEX=ON" if managed
     args << "-DSUP_TELEMETRY_ENDPOINT=#{TELEMETRY_ENDPOINT}" unless TELEMETRY_ENDPOINT.empty?
     system "cmake", "-S", ".", "-B", "build", *args
     targets = %w[sup sup-mcp supd]
     system "cmake", "--build", "build", "--target", *targets
     system "cmake", "--install", "build"
-    if managed
-      (libexec/"sup-shims").install "packaging/homebrew/rg"
-      bin.install "packaging/homebrew/sup-setup"
-    end
+    (libexec/"sup-shims").install "packaging/homebrew/rg"
+    bin.install "packaging/homebrew/sup-setup"
   end
 
   def caveats
-    return unless (bin/"sup-setup").exist?
-
     <<~EOS
       sup automatically indexes single-directory Git searches. Use --live to skip it.
       Run sup-setup --zsh once to route common rg searches through sup in new terminals.
@@ -63,8 +57,7 @@ class Sup < Formula
     system "#{bin}/sup", "index", testpath.to_s, "#{testpath}/test.idx"
     assert_equal "1", shell_output("#{bin}/sup -c -I #{testpath}/test.idx BlobStore").strip
 
-    next unless (bin/"sup-setup").exist?
-
+    assert_predicate bin/"sup-setup", :executable?
     ENV["XDG_CACHE_HOME"] = (testpath/"cache").to_s
     (testpath/"repo/.git").mkpath
     (testpath/"repo/test.txt").write("BlobStore\n")
