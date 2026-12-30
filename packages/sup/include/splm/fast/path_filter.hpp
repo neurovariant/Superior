@@ -144,11 +144,13 @@ class GlobFilter {
   };
 
   GlobFilter() = default;
-  explicit GlobFilter(const std::vector<std::string>& globs);
+  explicit GlobFilter(const std::vector<std::string>& globs,
+                      const std::vector<std::string>& type_globs = {});
 
   void add(std::string_view glob);
-  bool empty() const noexcept { return rules_.empty(); }
-  bool has_positive() const noexcept { return has_positive_; }
+  void add_type_glob(std::string_view glob);
+  bool empty() const noexcept { return rules_.empty() && type_rules_.empty(); }
+  bool has_positive() const noexcept { return has_positive_ || !type_rules_.empty(); }
 
   // Match a file given its relative path (from search root, no leading "./") and basename.
   bool match_file(std::string_view rel_path, std::string_view basename) const noexcept;
@@ -162,7 +164,11 @@ class GlobFilter {
   static std::string_view basename_of(std::string_view path) noexcept;
 
  private:
+  static bool parse_rule(std::string_view glob, Rule& out);
+  static bool rule_matches_file(const Rule& r, std::string_view rel_path, std::string_view basename) noexcept;
+
   std::vector<Rule> rules_;
+  std::vector<Rule> type_rules_;
   bool has_positive_ = false;
 };
 

@@ -634,7 +634,7 @@ std::vector<std::string> enumerate_files(const std::string& root_dir,
 
   const bool skip_hidden = opts.skip_hidden && !opts.no_ignore;
   const bool use_gitignore = !opts.no_ignore;
-  GlobFilter glob_filter(opts.globs);
+  GlobFilter glob_filter(opts.globs, opts.type_globs);
 
   std::string root_canon;
   std::shared_ptr<const GitignoreNode> root_gi;

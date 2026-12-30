@@ -1597,7 +1597,7 @@ GrepV2Stats run_streaming_impl(const std::string& root_dir,
   std::atomic<size_t>* global_emitted_ptr = (opts.max_matches > 0) ? &global_emitted : nullptr;
 
   if (is_reg_file) {
-    splm::fast::GlobFilter single_glob(opts.globs);
+    splm::fast::GlobFilter single_glob(opts.globs, opts.type_globs);
     if (!single_glob.empty()) {
       const std::string_view rel = opts.strip_root.empty()
           ? std::string_view(root_dir)
@@ -1640,7 +1640,7 @@ GrepV2Stats run_streaming_impl(const std::string& root_dir,
   // Keeps APFS purely in directory B-tree leaves (no ATTR_FILE_DATALENGTH) and saturates cores on us 1.
   const bool skip_hidden = opts.skip_hidden && !opts.no_ignore;
   const bool use_gitignore = !opts.no_ignore;
-  splm::fast::GlobFilter glob_filter(opts.globs);
+  splm::fast::GlobFilter glob_filter(opts.globs, opts.type_globs);
   std::string root_canon;
   std::shared_ptr<const splm::fast::GitignoreNode> root_gi;
   if (use_gitignore) {
@@ -2128,7 +2128,7 @@ GrepV2Stats run_indexed_impl(const detail::IndexV2Reader& reader,
   // Apply optional path_prefixes, excluded_paths, and -g/--glob filters on candidate doc paths before scanning
   const bool has_path_filter = !opts.path_prefixes.empty();
   const bool has_excluded = !opts.excluded_paths.empty();
-  splm::fast::GlobFilter glob_filter(opts.globs);
+  splm::fast::GlobFilter glob_filter(opts.globs, opts.type_globs);
   if ((has_path_filter || has_excluded || !glob_filter.empty()) && !candidates.empty()) {
     size_t write = 0;
     for (uint32_t doc : candidates) {
@@ -2510,7 +2510,7 @@ size_t list_files_v2_streaming(const std::string& root_dir,
                                std::vector<std::string>* paths_out) {
   struct stat st{};
   if (::stat(root_dir.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
-    splm::fast::GlobFilter single_glob(opts.globs);
+    splm::fast::GlobFilter single_glob(opts.globs, opts.type_globs);
     if (!single_glob.empty()) {
       const std::string_view rel = opts.strip_root.empty()
           ? std::string_view(root_dir)
@@ -2531,7 +2531,7 @@ size_t list_files_v2_streaming(const std::string& root_dir,
 
   const bool skip_hidden = opts.skip_hidden && !opts.no_ignore;
   const bool use_gitignore = !opts.no_ignore;
-  splm::fast::GlobFilter glob_filter(opts.globs);
+  splm::fast::GlobFilter glob_filter(opts.globs, opts.type_globs);
   std::string root_canon;
   std::shared_ptr<const splm::fast::GitignoreNode> root_gi;
   if (use_gitignore) {
@@ -2895,7 +2895,7 @@ size_t list_files_v2_indexed(const std::string& index_path,
                              std::vector<std::string>* paths_out) {
   detail::IndexV2Reader reader(index_path);
   const uint32_t n = reader.num_files();
-  splm::fast::GlobFilter glob_filter(opts.globs);
+  splm::fast::GlobFilter glob_filter(opts.globs, opts.type_globs);
   const bool has_filter = !glob_filter.empty() || !opts.path_prefixes.empty();
 
   if (!has_filter && !paths_out && out_fd < 0) return n;
@@ -3103,7 +3103,7 @@ GrepV2Stats GrepV2Session::search_formatted(const std::string& pattern,
 size_t GrepV2Session::list_files(std::vector<std::string>& paths_out,
                                  const GrepV2Options& opts) const {
   const uint32_t n = impl_->index.num_files();
-  splm::fast::GlobFilter glob_filter(opts.globs);
+  splm::fast::GlobFilter glob_filter(opts.globs, opts.type_globs);
   const bool has_filter = !glob_filter.empty() || !opts.path_prefixes.empty();
   paths_out.reserve(paths_out.size() + n);
   size_t count = 0;

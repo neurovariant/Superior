@@ -823,6 +823,7 @@ struct ValidatedSearchArgs {
   bool use_indexed = true;
   std::vector<std::string> raw_paths;
   std::vector<std::string> globs;
+  std::vector<std::string> type_globs;
 };
 
 ValidatedSearchArgs validate_search_query_args(const Value& args,
@@ -942,7 +943,7 @@ ValidatedSearchArgs validate_search_query_args(const Value& args,
   if (const Value* v = args.get("type")) {
     if (!v->is_string()) throw std::invalid_argument("'type' must be a string");
     if (!v->as_string().empty()) {
-      if (!splm::fast::expand_type_to_globs(v->as_string(), out.globs)) {
+      if (!splm::fast::expand_type_to_globs(v->as_string(), out.type_globs)) {
         throw std::invalid_argument("Unknown file type: '" + v->as_string() + "'");
       }
     }
@@ -964,6 +965,7 @@ ValidatedSearchArgs validate_search_query_args(const Value& args,
 struct ValidatedFilesArgs {
   std::string raw_path;
   std::vector<std::string> globs;
+  std::vector<std::string> type_globs;
   int64_t max_files = 200;
   bool include_hidden = false;
   bool include_ignored = false;
@@ -993,7 +995,7 @@ ValidatedFilesArgs validate_files_args(const Value& args) {
   if (const Value* v = args.get("type")) {
     if (!v->is_string()) throw std::invalid_argument("'type' must be a string");
     if (!v->as_string().empty()) {
-      if (!splm::fast::expand_type_to_globs(v->as_string(), out.globs)) {
+      if (!splm::fast::expand_type_to_globs(v->as_string(), out.type_globs)) {
         throw std::invalid_argument("Unknown file type: '" + v->as_string() + "'");
       }
     }
@@ -1051,6 +1053,7 @@ Value run_streaming_files_for_root(const std::string& workspace_root,
                                    Clock::time_point t0) {
   GrepV2Options lopts;
   lopts.globs = vf.globs;
+  lopts.type_globs = vf.type_globs;
   lopts.strip_root = workspace_root;
   lopts.no_ignore = vf.include_ignored;
   lopts.skip_hidden = !(vf.include_ignored || vf.include_hidden);
@@ -2069,6 +2072,7 @@ class WorkspaceEngine {
       if (use_indexed_list && session_ != nullptr) {
         GrepV2Options lopts;
         lopts.globs = vf.globs;
+        lopts.type_globs = vf.type_globs;
         lopts.strip_root = workspace_root_;
         if (!target.rel_path.empty()) lopts.path_prefixes.push_back(target.rel_path);
         session_->list_files(files, lopts);
@@ -2077,7 +2081,7 @@ class WorkspaceEngine {
           std::erase_if(files, [&](const std::string& p) { return deleted_files_.contains(p); });
         }
         if (!created_files_.empty()) {
-          splm::fast::GlobFilter gf(vf.globs);
+          splm::fast::GlobFilter gf(vf.globs, vf.type_globs);
           for (const auto& rel : created_files_) {
             if (!path_matches_prefix(rel, target.rel_path)) continue;
             if (!gf.empty() && !gf.match_file(rel, splm::fast::GlobFilter::basename_of(rel))) continue;
@@ -2117,6 +2121,23 @@ class WorkspaceEngine {
         }
         freshness_us += std::chrono::duration<double, std::micro>(Clock::now() - tf0).count();
       }
+      // If mode=='auto' and an explicit regular-file target is hidden/ignored (not in the
+      // snapshot or overlay), run live streaming so explicit paths match sup CLI / ripgrep.
+      if (use_indexed && vq.mode == "auto" && !targets.empty()) {
+        for (const auto& tp : targets) {
+          if (tp.rel_path.empty()) continue;
+          std::error_code ec;
+          if (std::filesystem::is_regular_file(tp.abs_path, ec) && !ec) {
+            const bool in_index =
+                (base_files_.contains(tp.rel_path) && !deleted_files_.contains(tp.rel_path)) ||
+                created_files_.contains(tp.rel_path);
+            if (!in_index) {
+              use_indexed = false;
+              break;
+            }
+          }
+        }
+      }
     }
 
     const std::string mode_used = use_indexed ? "indexed" : "live";
@@ -2130,6 +2151,7 @@ class WorkspaceEngine {
     sopts.pcre = vq.pcre;
     sopts.word_regexp = vq.word;
     sopts.globs = vq.globs;
+    sopts.type_globs = vq.type_globs;
     sopts.strip_root = workspace_root_;
     sopts.before_context = static_cast<uint32_t>(vq.context_lines);
     sopts.after_context = static_cast<uint32_t>(vq.context_lines);
@@ -2199,10 +2221,11 @@ class WorkspaceEngine {
 
       // Live-scan dirty & newly created overlay files matching targets + globs.
       if (!dirty_files_.empty() || !created_files_.empty()) {
-        splm::fast::GlobFilter gf(vq.globs);
+        splm::fast::GlobFilter gf(vq.globs, vq.type_globs);
         GrepV2Options live_opts = sopts;
         live_opts.threads = 1;
         live_opts.globs.clear();
+        live_opts.type_globs.clear();
         live_opts.path_prefixes.clear();
         live_opts.excluded_paths.clear();
         live_opts.max_retained_matches = 0;
@@ -2617,7 +2640,11 @@ class WorkspaceManager {
     const std::string canon = resolve_workspace_root(extract_optional_workspace(args));
     const ResolvedPath target = resolve_workspace_path_for_root(canon, vf.raw_path);
 
-    if (!vf.include_ignored && !vf.include_hidden) {
+    std::error_code target_ec;
+    const bool explicit_regular_file =
+        !target.rel_path.empty() && std::filesystem::is_regular_file(target.abs_path, target_ec) && !target_ec;
+
+    if (!vf.include_ignored && !vf.include_hidden && !explicit_regular_file) {
       if (auto it = cache_map_.find(canon); it != cache_map_.end() && it->second->second->has_session()) {
         lru_list_.splice(lru_list_.begin(), lru_list_, it->second);
         return it->second->second->handle_validated_files(vf, target, t0);

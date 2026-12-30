@@ -2860,11 +2860,76 @@ void test_v040_features(const fs::path& tmp_root,
     auto r_bbad = send_call(7, "sup_search_batch", R"({"queries":["AlphaSym"],"type":"not_a_real_lang"})");
     CHECK(r_bbad.get("result")->get("isError")->as_bool() == true);
 
+    // Bug #1 regression: type + negative !glob AND type + positive glob intersection (AND, not OR!)
+    write_text(repo / "tests" / "spec.ts", "export const SharedToken = 'test_ts_hit';\n");
+    write_text(repo / "tests" / "spec.py", "SharedToken = 'test_py_hit'\n");
+
+    auto r_tg_neg = send_call(8, "sup_files", R"({"type":"ts","glob":"!tests/**"})");
+    auto p_tg_neg = *splm::json::parse(r_tg_neg.get("result")->get("content")->as_array()[0].get("text")->as_string());
+    CHECK_MSG(p_tg_neg.get("total_files")->as_int() == 1 &&
+                  p_tg_neg.get("files")->as_array()[0].as_string() == "src/app.ts",
+              "sup_files(type='ts', glob='!tests/**') must exclude tests/spec.ts");
+
+    auto r_tg_pos = send_call(9, "sup_files", R"({"type":"ts","glob":"tests/**"})");
+    auto p_tg_pos = *splm::json::parse(r_tg_pos.get("result")->get("content")->as_array()[0].get("text")->as_string());
+    CHECK_MSG(p_tg_pos.get("total_files")->as_int() == 1 &&
+                  p_tg_pos.get("files")->as_array()[0].as_string() == "tests/spec.ts",
+              "sup_files(type='ts', glob='tests/**') must intersect type AND glob");
+
+    auto r_stg_neg = send_call(10, "sup_search",
+                               R"({"pattern":"SharedToken","type":"ts","glob":"!tests/**","output_mode":"files_with_matches"})");
+    auto p_stg_neg = *splm::json::parse(r_stg_neg.get("result")->get("content")->as_array()[0].get("text")->as_string());
+    CHECK_MSG(p_stg_neg.get("total_files")->as_int() == 1 &&
+                  p_stg_neg.get("files")->as_array()[0].as_string() == "src/app.ts",
+              "sup_search(type='ts', glob='!tests/**') must exclude tests/spec.ts");
+
+    // Bug #2 regression: explicit hidden regular file path works identically when workspace is warm
+    auto r_hid_f = send_call(11, "sup_files", R"({"path":".hidden_secret"})");
+    auto p_hid_f = *splm::json::parse(r_hid_f.get("result")->get("content")->as_array()[0].get("text")->as_string());
+    CHECK_MSG(p_hid_f.get("total_files")->as_int() == 1 &&
+                  p_hid_f.get("files")->as_array()[0].as_string() == ".hidden_secret",
+              "warm sup_files(path='.hidden_secret') must return explicit hidden file");
+
+    auto r_hid_s = send_call(12, "sup_search", R"({"pattern":"HIDDEN_ONLY_TOKEN","path":".hidden_secret"})");
+    auto p_hid_s = *splm::json::parse(r_hid_s.get("result")->get("content")->as_array()[0].get("text")->as_string());
+    CHECK_MSG(p_hid_s.get("total_matches")->as_int() == 1,
+              "warm sup_search(path='.hidden_secret', mode='auto') must find match in explicit hidden file");
+
     ::close(to_child[1]);
     std::fclose(rx);
     int st = 0;
     ::waitpid(pid, &st, 0);
     CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+  }
+
+  // 3. CLI regressions: type+glob order independence/intersection, -j clamp, -S regex escapes & Unicode
+  {
+    auto r_cli_neg = run_proc(sup_bin, {"--files", "-g", "!tests/**", "-t", "ts", repo.string()});
+    CHECK(r_cli_neg.exit_code == 0);
+    CHECK_MSG(r_cli_neg.stdout_str.find("spec.ts") == std::string::npos &&
+                  r_cli_neg.stdout_str.find("app.ts") != std::string::npos,
+              "CLI -g '!tests/**' -t ts must exclude tests/spec.ts, got: " + r_cli_neg.stdout_str);
+
+    auto r_cli_pos = run_proc(sup_bin, {"--files", "-t", "ts", "-g", "tests/**", repo.string()});
+    CHECK(r_cli_pos.exit_code == 0);
+    CHECK_MSG(r_cli_pos.stdout_str.find("spec.ts") != std::string::npos &&
+                  r_cli_pos.stdout_str.find("app.ts") == std::string::npos &&
+                  r_cli_pos.stdout_str.find("spec.py") == std::string::npos,
+              "CLI -t ts -g 'tests/**' must intersect type AND glob, got: " + r_cli_pos.stdout_str);
+
+    // -j huge value must be clamped and finish fast
+    auto r_j = run_proc(sup_bin, {"-j", "999999", "-c", "SharedToken", repo.string()});
+    CHECK_MSG(r_j.exit_code == 0, "CLI -j 999999 failed");
+
+    // -S smart-case must ignore regex class escapes (\D, \S) and detect non-ASCII Unicode uppercase
+    write_text(repo / "smart_case_extra.txt", "abc DEF\ncafé lower\n");
+    auto r_sc_esc = run_proc(sup_bin, {"-S", "-c", "\\D+def", (repo / "smart_case_extra.txt").string()});
+    CHECK_MSG(r_sc_esc.exit_code == 0 && r_sc_esc.stdout_str == "1\n",
+              "CLI -S '\\D+def' should remain case-insensitive, got: " + r_sc_esc.stdout_str);
+
+    auto r_sc_uni_upper = run_proc(sup_bin, {"-S", "-c", "cafÉ", (repo / "smart_case_extra.txt").string()});
+    CHECK_MSG(r_sc_uni_upper.exit_code == 1,
+              "CLI -S 'cafÉ' should be case-sensitive and NOT match lowercase 'café'");
   }
 }
 

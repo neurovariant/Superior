@@ -31,7 +31,8 @@ struct GrepOptions {
   bool line_index = false;        // --line-index: embed line-level accelerator for dense trigrams (requires snapshot)
   bool regex = false;             // -E: line-oriented regular expression
   bool pcre = false;              // -P: PCRE2-style lookahead/lookbehind/backreferences (zero external deps)
-  std::vector<std::string> globs; // -g / --glob: repeatable include/exclude globs
+  std::vector<std::string> globs;      // -g / --glob: repeatable include/exclude globs
+  std::vector<std::string> type_globs; // -t / --type: expanded language-type globs (ANDed with globs)
   bool word_regexp = false;       // -w / --word-regexp: whole-word boundary matching
   uint32_t before_context = 0;    // -B / --before-context
   uint32_t after_context = 0;     // -A / --after-context

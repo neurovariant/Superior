@@ -122,6 +122,7 @@ struct GrepV2Options {
 
   // Agent-ready filtering, context & output-budget controls
   std::vector<std::string> globs;         // -g / --glob (repeatable)
+  std::vector<std::string> type_globs;    // -t / --type: expanded language-type globs (ANDed with globs)
   std::vector<std::string> path_prefixes; // optional indexed path prefix filters
   std::vector<std::string> excluded_paths; // optional sorted relative paths to skip in indexed search
   std::string strip_root;                 // optional root prefix for glob matching on indexed paths

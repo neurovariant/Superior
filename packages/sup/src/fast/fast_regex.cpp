@@ -2027,4 +2027,55 @@ bool Regex::simulate(const uint8_t* begin, const uint8_t* end, const uint8_t* po
     s.active.swap(s.next);
   }
 }
+
+bool pattern_has_uppercase(std::string_view pattern, bool fixed_strings) noexcept {
+  const auto* p = reinterpret_cast<const uint8_t*>(pattern.data());
+  const auto* end = p + pattern.size();
+  while (p < end) {
+    if (!fixed_strings && *p == '\\') {
+      ++p;
+      if (p >= end) break;
+      const uint8_t esc = *p++;
+      if ((esc == 'p' || esc == 'P' || esc == 'u') && p < end && *p == '{') {
+        ++p;
+        while (p < end && *p != '}') ++p;
+        if (p < end) ++p;
+      } else if ((esc == 'p' || esc == 'P') && p < end) {
+        ++p;
+      } else if (esc == 'x') {
+        for (int k = 0; k < 2 && p < end; ++k) ++p;
+      }
+      continue;
+    }
+    if (!fixed_strings && *p == '(' && (p + 1) < end && p[1] == '?') {
+      p += 2;
+      if (p < end && *p == 'P' && (p + 1) < end && p[1] == '<') {
+        p += 2;
+        while (p < end && *p != '>') ++p;
+        if (p < end) ++p;
+        continue;
+      }
+      if (p < end && *p == '<' && (p + 1) < end && p[1] != '=' && p[1] != '!') {
+        ++p;
+        while (p < end && *p != '>') ++p;
+        if (p < end) ++p;
+        continue;
+      }
+      // Inline flags like (?i), (?ims:...), (?-i)
+      const uint8_t* q = p;
+      while (q < end && (*q == '-' || *q == 'i' || *q == 'm' || *q == 's' || *q == 'u' || *q == 'U' || *q == 'x')) {
+        ++q;
+      }
+      if (q > p && q < end && (*q == ':' || *q == ')')) {
+        p = q + 1;
+      }
+      continue;
+    }
+    const int cp = decode(p, end);
+    if (cp >= 'A' && cp <= 'Z') return true;
+    if (cp >= 128 && contains(upper_letters, cp)) return true;
+  }
+  return false;
+}
+
 }  // namespace splm::fast::detail

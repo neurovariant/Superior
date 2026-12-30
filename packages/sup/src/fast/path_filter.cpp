@@ -928,20 +928,23 @@ std::shared_ptr<const GitignoreNode> load_child_gitignore(
 }
 
 // ============================================================================
-// GlobFilter (-g / --glob)
+// GlobFilter (-g / --glob and -t / --type)
 // ============================================================================
-GlobFilter::GlobFilter(const std::vector<std::string>& globs) {
+GlobFilter::GlobFilter(const std::vector<std::string>& globs,
+                       const std::vector<std::string>& type_globs) {
   rules_.reserve(globs.size());
   for (const auto& g : globs) add(g);
+  type_rules_.reserve(type_globs.size());
+  for (const auto& tg : type_globs) add_type_glob(tg);
 }
 
-void GlobFilter::add(std::string_view glob) {
-  if (glob.empty()) return;
+bool GlobFilter::parse_rule(std::string_view glob, Rule& out) {
+  if (glob.empty()) return false;
   Rule r;
   if (glob.front() == '!') {
     r.negated = true;
     glob.remove_prefix(1);
-    if (glob.empty()) return;
+    if (glob.empty()) return false;
   }
   while (glob.size() >= 2 && glob[0] == '.' && glob[1] == '/') {
     glob.remove_prefix(2);
@@ -953,14 +956,27 @@ void GlobFilter::add(std::string_view glob) {
   if (!glob.empty() && glob.back() == '/') {
     r.dir_only = true;
     while (!glob.empty() && glob.back() == '/') glob.remove_suffix(1);
-    if (glob.empty()) return;
+    if (glob.empty()) return false;
   }
   if (glob.find('/') != std::string_view::npos) {
     r.has_slash = true;
   }
   r.pattern.assign(glob.data(), glob.size());
+  out = std::move(r);
+  return true;
+}
+
+void GlobFilter::add(std::string_view glob) {
+  Rule r;
+  if (!parse_rule(glob, r)) return;
   if (!r.negated) has_positive_ = true;
   rules_.push_back(std::move(r));
+}
+
+void GlobFilter::add_type_glob(std::string_view glob) {
+  Rule r;
+  if (!parse_rule(glob, r)) return;
+  type_rules_.push_back(std::move(r));
 }
 
 std::string_view GlobFilter::strip_root(std::string_view path, std::string_view root) noexcept {
@@ -980,45 +996,59 @@ std::string_view GlobFilter::basename_of(std::string_view path) noexcept {
   return (slash == std::string_view::npos) ? path : path.substr(slash + 1);
 }
 
+bool GlobFilter::rule_matches_file(const Rule& r,
+                                   std::string_view rel_path,
+                                   std::string_view basename) noexcept {
+  if (r.dir_only) {
+    // Directory-only glob like `!vendor/` or `src/`: match any file inside that directory
+    if (!r.has_slash) {
+      size_t start = 0;
+      while (start < rel_path.size()) {
+        size_t slash = rel_path.find('/', start);
+        if (slash == std::string_view::npos) break;  // last segment is filename, not dir
+        if (glob_match(r.pattern, rel_path.substr(start, slash - start))) {
+          return true;
+        }
+        start = slash + 1;
+      }
+      return false;
+    }
+    size_t pos = 0;
+    while ((pos = rel_path.find('/', pos)) != std::string_view::npos) {
+      if (glob_match(r.pattern, rel_path.substr(0, pos))) {
+        return true;
+      }
+      ++pos;
+    }
+    return false;
+  }
+  if (r.has_slash) {
+    return glob_match(r.pattern, rel_path);
+  }
+  return glob_match(r.pattern, basename) || glob_match(r.pattern, rel_path);
+}
+
 bool GlobFilter::match_file(std::string_view rel_path, std::string_view basename) const noexcept {
-  if (rules_.empty()) return true;
+  if (rules_.empty() && type_rules_.empty()) return true;
   while (rel_path.size() >= 2 && rel_path[0] == '.' && rel_path[1] == '/') {
     rel_path.remove_prefix(2);
   }
+  // Evaluate language-type rules (`-t` / `type`) independently and AND with user `-g` globs.
+  if (!type_rules_.empty()) {
+    bool type_matched = false;
+    for (const auto& r : type_rules_) {
+      if (rule_matches_file(r, rel_path, basename)) {
+        type_matched = !r.negated;
+      }
+    }
+    if (!type_matched) return false;
+  }
+  if (rules_.empty()) return true;
   bool matched = !has_positive_;
   for (const auto& r : rules_) {
-    bool hit = false;
-    if (r.dir_only) {
-      // Directory-only glob like `!vendor/` or `src/`: match any file inside that directory
-      if (!r.has_slash) {
-        // Check every directory segment of rel_path
-        size_t start = 0;
-        while (start < rel_path.size()) {
-          size_t slash = rel_path.find('/', start);
-          if (slash == std::string_view::npos) break;  // last segment is filename, not dir
-          if (glob_match(r.pattern, rel_path.substr(start, slash - start))) {
-            hit = true;
-            break;
-          }
-          start = slash + 1;
-        }
-      } else {
-        // Check every prefix directory of rel_path
-        size_t pos = 0;
-        while ((pos = rel_path.find('/', pos)) != std::string_view::npos) {
-          if (glob_match(r.pattern, rel_path.substr(0, pos))) {
-            hit = true;
-            break;
-          }
-          ++pos;
-        }
-      }
-    } else if (r.has_slash) {
-      hit = glob_match(r.pattern, rel_path);
-    } else {
-      hit = glob_match(r.pattern, basename) || glob_match(r.pattern, rel_path);
+    if (rule_matches_file(r, rel_path, basename)) {
+      matched = !r.negated;
     }
-    if (hit) matched = !r.negated;
   }
   return matched;
 }

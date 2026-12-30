@@ -1682,7 +1682,7 @@ static GrepStats scan_tree(const std::string& root_dir,
   // Single regular file fast path
   struct stat root_st{};
   if (::stat(root_dir.c_str(), &root_st) == 0 && S_ISREG(root_st.st_mode)) {
-    GlobFilter single_glob(opts.globs);
+    GlobFilter single_glob(opts.globs, opts.type_globs);
     if (!single_glob.empty()) {
       const std::string_view rel(root_dir);
       if (!single_glob.match_file(rel, GlobFilter::basename_of(rel))) {
@@ -1725,13 +1725,13 @@ static GrepStats scan_tree(const std::string& root_dir,
 #endif
   const bool skip_hidden = opts.skip_hidden && !opts.no_ignore;
   const bool use_gitignore = !opts.no_ignore;
-  GlobFilter glob_filter(opts.globs);
+  GlobFilter glob_filter(opts.globs, opts.type_globs);
   std::string root_canon;
   std::shared_ptr<const GitignoreNode> root_gi;
   if (use_gitignore) {
     root_gi = load_root_gitignore(root_dir, &root_canon);
   }
-  const int n_threads = (opts.threads > 0) ? opts.threads : default_dir_threads;
+  const int n_threads = std::min(256, (opts.threads > 0) ? opts.threads : default_dir_threads);
 
   struct alignas(64) WorkerOut {
     size_t files_scanned = 0;
@@ -1988,7 +1988,7 @@ static GrepStats scan_tree(const std::string& root_dir,
                   }
                   if (nm[1] == '\0' || (nm[1] == '.' && nm[2] == '\0')) continue;
                   if (slen == 4 && std::memcmp(nm, ".git", 4) == 0) continue;
-                  if (skip_hidden) continue;
+                  if (skip_hidden && !use_gitignore) continue;
                 }
                 unsigned char dtype = ent->d_type;
                 if (dtype == DT_UNKNOWN) {
@@ -2213,7 +2213,7 @@ static GrepStats scan_tree(const std::string& root_dir,
               }
               if (nm[1] == '\0' || (nm[1] == '.' && nm[2] == '\0')) continue;
               if (slen == 4 && std::memcmp(nm, ".git", 4) == 0) continue;
-              if (skip_hidden) continue;
+              if (skip_hidden && !use_gitignore) continue;
             }
             unsigned char dtype = ent->d_type;
             if (dtype == DT_UNKNOWN) {
@@ -2242,7 +2242,7 @@ static GrepStats scan_tree(const std::string& root_dir,
             const size_t slen = re.name_len;
             const std::string_view name_sv(nm, slen);
             if (re.is_dir) {
-              if (cur_gi && cur_gi->is_ignored(dw.canon, name_sv, true)) continue;
+              if (should_skip_entry(cur_gi, dw.canon, name_sv, true, skip_hidden)) continue;
               std::string child_rel;
               if (!glob_filter.empty()) {
                 child_rel = join_rel(dw.rel_prefix, nm, slen);
@@ -2253,7 +2253,7 @@ static GrepStats scan_tree(const std::string& root_dir,
               local_subdirs.push_back({join_path(dir_path, nm, slen), std::move(child_canon),
                                        std::move(child_rel), cur_gi, false});
             } else {
-              if (cur_gi && cur_gi->is_ignored(dw.canon, name_sv, false)) continue;
+              if (should_skip_entry(cur_gi, dw.canon, name_sv, false, skip_hidden)) continue;
               if (!glob_filter.empty()) {
                 std::string entry_rel = join_rel(dw.rel_prefix, nm, slen);
                 if (!glob_filter.match_file(entry_rel, name_sv)) continue;
@@ -2362,7 +2362,7 @@ static size_t list_tree(const std::string& root_dir,
                         FdSink* fd_sink) {
   struct stat root_st{};
   if (::stat(root_dir.c_str(), &root_st) == 0 && S_ISREG(root_st.st_mode)) {
-    GlobFilter single_glob(opts.globs);
+    GlobFilter single_glob(opts.globs, opts.type_globs);
     if (!single_glob.empty()) {
       const std::string_view rel(root_dir);
       if (!single_glob.match_file(rel, GlobFilter::basename_of(rel))) {
@@ -2381,7 +2381,7 @@ static size_t list_tree(const std::string& root_dir,
 
   const bool skip_hidden = opts.skip_hidden && !opts.no_ignore;
   const bool use_gitignore = !opts.no_ignore;
-  GlobFilter glob_filter(opts.globs);
+  GlobFilter glob_filter(opts.globs, opts.type_globs);
   std::string root_canon;
   std::shared_ptr<const GitignoreNode> root_gi;
   if (use_gitignore) {
@@ -2605,7 +2605,7 @@ static size_t list_tree(const std::string& root_dir,
                   }
                   if (nm[1] == '\0' || (nm[1] == '.' && nm[2] == '\0')) continue;
                   if (slen == 4 && std::memcmp(nm, ".git", 4) == 0) continue;
-                  if (skip_hidden) continue;
+                  if (skip_hidden && !use_gitignore) continue;
                 }
                 unsigned char dtype = ent->d_type;
                 if (dtype == DT_UNKNOWN) {
@@ -2828,7 +2828,7 @@ static size_t list_tree(const std::string& root_dir,
               }
               if (nm[1] == '\0' || (nm[1] == '.' && nm[2] == '\0')) continue;
               if (slen == 4 && std::memcmp(nm, ".git", 4) == 0) continue;
-              if (skip_hidden) continue;
+              if (skip_hidden && !use_gitignore) continue;
             }
             unsigned char dtype = ent->d_type;
             if (dtype == DT_UNKNOWN) {
@@ -2856,7 +2856,7 @@ static size_t list_tree(const std::string& root_dir,
             const size_t slen = re.name_len;
             const std::string_view name_sv(nm, slen);
             if (re.is_dir) {
-              if (cur_gi && cur_gi->is_ignored(dw.canon, name_sv, true)) continue;
+              if (should_skip_entry(cur_gi, dw.canon, name_sv, true, skip_hidden)) continue;
               std::string child_rel;
               if (!glob_filter.empty()) {
                 child_rel = join_rel(dw.rel_prefix, nm, slen);
@@ -2872,7 +2872,7 @@ static size_t list_tree(const std::string& root_dir,
               local_subdirs.push_back({std::move(sub), std::move(child_canon),
                                        std::move(child_rel), cur_gi, false});
             } else {
-              if (cur_gi && cur_gi->is_ignored(dw.canon, name_sv, false)) continue;
+              if (should_skip_entry(cur_gi, dw.canon, name_sv, false, skip_hidden)) continue;
               if (!glob_filter.empty()) {
                 std::string entry_rel = join_rel(dw.rel_prefix, nm, slen);
                 if (!glob_filter.match_file(entry_rel, name_sv)) continue;
@@ -2960,7 +2960,7 @@ size_t list_files_indexed(const std::string& index_path,
                           const GrepOptions& opts) {
   detail::IndexReader reader(index_path);
   const uint32_t n = reader.num_files();
-  GlobFilter glob_filter(opts.globs);
+  GlobFilter glob_filter(opts.globs, opts.type_globs);
   size_t count = 0;
   if (paths_out) paths_out->reserve(paths_out->size() + n);
   for (uint32_t doc = 0; doc < n; ++doc) {
@@ -2977,7 +2977,7 @@ size_t list_files_indexed_to_fd(const std::string& index_path,
                                 const GrepOptions& opts) {
   detail::IndexReader reader(index_path);
   const uint32_t n = reader.num_files();
-  GlobFilter glob_filter(opts.globs);
+  GlobFilter glob_filter(opts.globs, opts.type_globs);
   FdSink sink(out_fd);
   std::string out_buf;
   out_buf.reserve(MatchOutput::kFlushThreshold);
@@ -3094,7 +3094,7 @@ GrepStats run_indexed_search(const detail::IndexReader& reader,
       : reader.literal_candidates(pattern);
   if (candidates.empty()) return total;
 
-  GlobFilter glob_filter(opts.globs);
+  GlobFilter glob_filter(opts.globs, opts.type_globs);
   if (!glob_filter.empty()) {
     size_t write = 0;
     for (uint32_t doc : candidates) {

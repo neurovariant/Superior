@@ -111,6 +111,7 @@ fast::GrepOptions to_fast_options(const v2::GrepV2Options& o) {
   f.regex = o.regex;
   f.pcre = o.pcre;
   f.globs = o.globs;
+  f.type_globs = o.type_globs;
   f.word_regexp = o.word_regexp;
   f.before_context = o.before_context;
   f.after_context = o.after_context;
@@ -188,7 +189,7 @@ void usage(const char* argv0) {
       "  %s telemetry [on|off|status|reset]\n\n"
       "Flags:\n"
       "  -i, --ignore-case          Case-insensitive search (with Unicode case folding)\n"
-      "  -S, --smart-case           Case-insensitive unless pattern has uppercase ASCII\n"
+      "  -S, --smart-case           Case-insensitive unless pattern has uppercase\n"
       "  -w, --word-regexp          Whole-word boundary matching\n"
       "  -F, --fixed-strings        Treat pattern as a literal string (disable regex)\n"
       "  -E, --regex / -P, --pcre2  Regular expression (default) / PCRE2 pattern\n"
@@ -626,8 +627,8 @@ int main(int argc, char** argv) try {
       else if (a == "-g" || a == "--glob") opts.globs.push_back(require_arg(i, argc, argv, a.c_str()));
       else if (a.rfind("--glob=", 0) == 0) opts.globs.push_back(a.substr(7));
       else if (a.size() > 2 && a[0] == '-' && a[1] == 'g') opts.globs.push_back(a.substr(2));
-      else if (a == "-j") opts.threads = parse_nonneg_int(require_arg(i, argc, argv, "-j"), "-j");
-      else if (a.size() > 2 && a[0] == '-' && a[1] == 'j') opts.threads = parse_nonneg_int(a.substr(2), "-j");
+      else if (a == "-j") opts.threads = std::min(256, parse_nonneg_int(require_arg(i, argc, argv, "-j"), "-j"));
+      else if (a.size() > 2 && a[0] == '-' && a[1] == 'j') opts.threads = std::min(256, parse_nonneg_int(a.substr(2), "-j"));
       else if (a == "-h" || a == "--help") { usage(argv[0]); return 0; }
       else if (a.size() > 1 && a[0] == '-') throw std::invalid_argument("Unknown option for index: " + a);
       else pos.push_back(a);
@@ -696,11 +697,11 @@ int main(int argc, char** argv) try {
       else if (a == "--no-ignore") { opts.skip_hidden = false; opts.no_ignore = true; }
       else if (a == "--type") {
         const std::string tn = require_arg(i, argc, argv, "--type");
-        if (!fast::expand_type_to_globs(tn, opts.globs))
+        if (!fast::expand_type_to_globs(tn, opts.type_globs))
           throw std::invalid_argument("Unknown file type: " + tn);
       } else if (a.rfind("--type=", 0) == 0) {
         const std::string tn = a.substr(7);
-        if (!fast::expand_type_to_globs(tn, opts.globs))
+        if (!fast::expand_type_to_globs(tn, opts.type_globs))
           throw std::invalid_argument("Unknown file type: " + tn);
       }
       else if (a == "--stats") stats_only = true;
@@ -784,7 +785,7 @@ int main(int argc, char** argv) try {
           case 'g': opts.globs.push_back(rest_or_next("-g")); k = a.size(); break;
           case 't': {
             const std::string tn = rest_or_next("-t");
-            if (!fast::expand_type_to_globs(tn, opts.globs))
+            if (!fast::expand_type_to_globs(tn, opts.type_globs))
               throw std::invalid_argument("Unknown file type: " + tn);
             k = a.size();
             break;
@@ -809,7 +810,7 @@ int main(int argc, char** argv) try {
             k = a.size();
             break;
           case 'j':
-            opts.threads = parse_nonneg_int(rest_or_next("-j"), "-j");
+            opts.threads = std::min(256, parse_nonneg_int(rest_or_next("-j"), "-j"));
             k = a.size();
             break;
           case 'I':
@@ -949,11 +950,9 @@ int main(int argc, char** argv) try {
 
   const std::string pattern = pos[0];
   if (smart_case && !opts.case_insensitive) {
-    bool has_upper = false;
-    for (unsigned char ch : pattern) {
-      if (ch >= 'A' && ch <= 'Z') { has_upper = true; break; }
+    if (!fast::detail::pattern_has_uppercase(pattern, fixed_strings)) {
+      opts.case_insensitive = true;
     }
-    if (!has_upper) opts.case_insensitive = true;
   }
   if (pattern.empty()) {
     std::fprintf(stderr,

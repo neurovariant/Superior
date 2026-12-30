@@ -163,4 +163,9 @@ class Regex {
   std::bitset<128> fast_word_bytes_{};
 };
 
+// Smart-case helper: returns true if `pattern` contains an uppercase ASCII or Unicode letter,
+// ignoring regex escape sequences (\D, \S, \W, \B, \A, \Z, \p{...}, \P{...}, \xHH, \u{...})
+// and group introducers ((?P<name>, (?<name>, (?ims)) when `fixed_strings` is false.
+bool pattern_has_uppercase(std::string_view pattern, bool fixed_strings) noexcept;
+
 }  // namespace splm::fast::detail
