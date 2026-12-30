@@ -2,6 +2,12 @@
 
 All notable changes to `Superior` are documented in this file.
 
+## [0.4.1] - 2026-12-30
+
+- Homebrew builds automatically index searches within a single Git directory. Later searches check for changes and refresh the index. Use `sup --explain Pattern .` to see the search mode or `--live` to skip the cache.
+- Run `sup-setup -- codex` to route common `rg` searches through Superior for one agent session. Run `sup-setup --zsh` once for new zsh terminals. Keep ripgrep installed for pipelines and unsupported flags.
+- Portable builds support `--auto-index` on request. The setup helper ships with Homebrew.
+
 ## [0.4.0] - 2026-12-30
 
 ### Added

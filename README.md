@@ -52,9 +52,9 @@ To change the install directory or version, set `SUP_INSTALL_DIR` (default `~/.l
 brew install neurovariant/sup/sup
 ```
 
-#### Indexed search and agent setup (next Homebrew release)
+#### Indexed search and agent setup (Homebrew 0.4.1+)
 
-In the new Homebrew build, `sup` automatically indexes a single directory in a Git worktree. The first search builds a compact trigram index. Later searches check the file list and metadata and rebuild after changes. Run `sup --explain Pattern .` to see `built`, `hit`, or `live`. Use `--live` to skip the cache or `--auto-index` to request it outside Git. Explicit `-I` snapshots keep their existing behavior.
+In Homebrew builds, `sup` automatically indexes a single directory in a Git worktree. The first search builds a compact trigram index. Later searches check the file list and metadata and rebuild after changes. Run `sup --explain Pattern .` to see `built`, `hit`, or `live`. Use `--live` to skip the cache or `--auto-index` to request it outside Git. Explicit `-I` snapshots keep their existing behavior.
 
 To route common `rg` searches through Superior, choose one scope.
 
