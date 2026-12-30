@@ -48,6 +48,7 @@ jobs:
           apt-get update
           apt-get install -y --no-install-recommends \
             ca-certificates \
+            curl \
             git \
             gcc-12 \
             g++-12 \
@@ -65,8 +66,8 @@ jobs:
           actual_arch="$(uname -m)"
           echo "Host arch: ${actual_arch} (expected: ${EXPECTED_ARCH})"
           test "${actual_arch}" = "${EXPECTED_ARCH}"
-          ldd --version | head -n 1
-          g++-12 --version | head -n 1
+          ldd --version | sed -n '1p'
+          g++-12 --version | sed -n '1p'
 
       - uses: actions/checkout@v4
         with:
