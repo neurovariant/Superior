@@ -944,9 +944,13 @@ uint64_t compute_index_checksum64(const uint8_t* data, size_t len) noexcept {
 // ============================================================================
 // SPLMIDX2 Parallel 256-Bucket Presence-Bitmap Index Builder
 // ============================================================================
+std::vector<std::string> index_inputs(const std::string& root_dir, const GrepOptions& opts) {
+  return enumerate_files(root_dir, {}, opts);
+}
+
 IndexStats build_index_v2(const std::string& root_dir,
                           const std::string& index_path,
-                          const GrepOptions& opts) {
+                          const GrepOptions& opts, bool require_complete) {
   if ((opts.compress_snapshot || opts.line_index) && !opts.snapshot) {
     throw std::invalid_argument("--compress and --line-index require --snapshot");
   }
@@ -1187,7 +1191,7 @@ IndexStats build_index_v2(const std::string& root_dir,
     extract_worker(0);
   }
 
-  if (opts.snapshot && incomplete.load(std::memory_order_relaxed)) {
+  if ((opts.snapshot || require_complete) && incomplete.load(std::memory_order_relaxed)) {
     throw std::runtime_error("Snapshot incomplete: unreadable, changed, or oversized file (64 MiB maximum)");
   }
 

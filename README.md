@@ -49,9 +49,25 @@ To change the install directory or version, set `SUP_INSTALL_DIR` (default `~/.l
 ### Install with Homebrew (includes `supd`)
 
 ```sh
-brew tap neurovariant/sup
-brew install sup
+brew install neurovariant/sup/sup
 ```
+
+#### Indexed search and agent setup (next Homebrew release)
+
+In the new Homebrew build, `sup` automatically indexes a single directory in a Git worktree. The first search builds a compact trigram index. Later searches check the file list and metadata and rebuild after changes. Run `sup --explain Pattern .` to see `built`, `hit`, or `live`. Use `--live` to skip the cache or `--auto-index` to request it outside Git. Explicit `-I` snapshots keep their existing behavior.
+
+To route common `rg` searches through Superior, choose one scope.
+
+```sh
+sup-setup -- codex    # Only this process and its children. Also works with claude or pi.
+sup-setup --zsh       # New zsh terminals and agents launched from them
+```
+
+The second command adds one marked PATH entry to `.zshrc`. Remove the line marked `# Superior rg shim` and reopen the terminal to undo it. Neither installation nor setup changes your Markdown files or registers MCP. Existing shell aliases, built-in agent search tools and absolute executable paths can bypass the shim.
+
+The shim uses Superior's output format for common searches. Keep ripgrep installed for pipelines, `--json`, `-c`, and unsupported flags. Set `SUP_RG_BYPASS=1` to force ripgrep. For exact ripgrep behavior in scripts, use the per-process setup only for your agent.
+
+The cache holds file paths and trigram postings, without source snapshots. It lives under `$XDG_CACHE_HOME/superior-cli-v1`, defaulting to `~/Library/Caches/superior-cli-v1` on macOS or `~/.cache/superior-cli-v1` on Linux. Delete that directory between searches to reclaim space. Single files, multiple paths, `--files`, `--no-ignore`, busy or unavailable caches and inputs above 64 MiB per file or 512 MiB total use live search.
 
 ### Build from source
 

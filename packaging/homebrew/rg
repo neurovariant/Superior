@@ -1,0 +1,41 @@
+#!/bin/bash
+# Homebrew installs this outside bin. Only sup-setup puts it ahead of ripgrep.
+set -f
+shim_dir=${0%/*}
+real_rg() {
+  local dir
+  local IFS=:
+  for dir in $PATH; do
+    [[ -n "$dir" && -x "$dir/rg" && ! "$dir/rg" -ef "$0" ]] || continue
+    exec "$dir/rg" "$@"
+  done
+  echo "sup: this command needs ripgrep (brew install ripgrep)" >&2
+  exit 127
+}
+
+# Forward only known search options. In particular rg -I, -E, -c and --json
+# have different meanings or output formats. Never dispatch sup subcommands.
+[[ -n "${RIPGREP_CONFIG_PATH:-}" || -n "${SUP_RG_BYPASS:-}" ]] && real_rg "$@"
+original=("$@")
+positional=0
+files=false
+while (($#)); do
+  case "$1" in
+    --) shift; positional=$((positional + $#)); break ;;
+    -|''|--json|--count) real_rg "${original[@]}" ;;
+    --files) files=true ;;
+    --ignore-case|--smart-case|--fixed-strings|--word-regexp|--line-number|--files-with-matches|--hidden|--no-ignore) ;;
+    --glob|--type|--max-count|--context|--after-context|--before-context|-g|-t|-m|-C|-A|-B|-j)
+      (($# > 1)) || real_rg "${original[@]}"
+      shift ;;
+    --glob=*|--type=*|--max-count=*|--context=*|--after-context=*|--before-context=*|-g?*|-t?*) ;;
+    --*) real_rg "${original[@]}" ;;
+    -*) [[ "$1" =~ ^-[iSFwnl]+$ || "$1" =~ ^-[CABmj][0-9]+$ ]] || real_rg "${original[@]}" ;;
+    *) ((positional++)) ;;
+  esac
+  shift
+done
+if ! "$files" && ((positional < 2)) && [[ -p /dev/stdin || -f /dev/stdin || -S /dev/stdin ]]; then
+  real_rg "${original[@]}"
+fi
+exec "$shim_dir/../../bin/sup" --auto-index "${original[@]}"

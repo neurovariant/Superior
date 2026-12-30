@@ -1,6 +1,7 @@
 cmake_minimum_required(VERSION 3.22)
 project(Superior VERSION 0.4.0 LANGUAGES C CXX)
 
+option(SUP_AUTO_INDEX "Reuse a private compact index for single-directory Git searches" OFF)
 option(SUP_BUILD_BENCHMARKS "Build optional benchmark binaries (sup-metal on macOS)" OFF)
 option(SUP_BUILD_DAEMON "Build supd multi-version layered HTTP daemon and tests" ON)
 set(SUP_TELEMETRY_ENDPOINT "" CACHE STRING "Optional HTTPS endpoint for opt-in anonymous daily telemetry pings")
@@ -32,6 +33,7 @@ set(SUP_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/packages/sup")
 # ------------------------------------------------------------------------------
 add_executable(sup
   "${SUP_ROOT}/src/cli/sup.cpp"
+  "${SUP_ROOT}/src/cli/auto_index.cpp"
   "${SUP_ROOT}/src/grep_v2/scan_schedules.cpp"
   "${SUP_ROOT}/src/grep_v2/index_v2.cpp"
   "${SUP_ROOT}/src/grep_v2/aot_policy.cpp"
@@ -45,6 +47,7 @@ add_executable(sup
 )
 target_include_directories(sup PRIVATE "${SUP_ROOT}/include")
 target_compile_definitions(sup PRIVATE
+  SUP_AUTO_INDEX=$<BOOL:${SUP_AUTO_INDEX}>
   SPLM_GREP_V2_AOT_ONLY=1
   SUP_VERSION="${PROJECT_VERSION}"
   SUP_TELEMETRY_ENDPOINT="${SUP_TELEMETRY_ENDPOINT}"
@@ -86,6 +89,13 @@ add_executable(sup_agent_tests
 target_include_directories(sup_agent_tests PRIVATE "${SUP_ROOT}/include")
 target_compile_options(sup_agent_tests PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
 target_link_libraries(sup_agent_tests PRIVATE Threads::Threads)
+if(SUP_AUTO_INDEX)
+  find_package(Python3 COMPONENTS Interpreter QUIET)
+  if(Python3_Interpreter_FOUND)
+    add_test(NAME sup_homebrew_tests
+      COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/packaging/homebrew/test_install.py" $<TARGET_FILE:sup>)
+  endif()
+endif()
 add_test(NAME sup_agent_tests
   COMMAND sup_agent_tests $<TARGET_FILE:sup> $<TARGET_FILE:sup-mcp>
 )

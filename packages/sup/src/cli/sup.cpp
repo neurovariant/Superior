@@ -7,6 +7,7 @@
 //   sup mcp [root...]                        : native zero-dep stdio MCP server (sup-mcp)
 //   sup serve [args...]                      : multi-version layered Git HTTP daemon (supd)
 
+#include "auto_index.hpp"
 #include "splm/fast_grep.hpp"
 #include "splm/grep_v2.hpp"
 #include "splm/fast/mini_json.hpp"
@@ -188,6 +189,8 @@ void usage(const char* argv0) {
       "  %s serve [args...]\n"
       "  %s telemetry [on|off|status|reset]\n\n"
       "Flags:\n"
+      "  --auto-index               Build or refresh a private compact index for a directory\n"
+      "  --live                     Skip automatic indexing and search files directly\n"
       "  -i, --ignore-case          Case-insensitive search (with Unicode case folding)\n"
       "  -S, --smart-case           Case-insensitive unless pattern has uppercase\n"
       "  -w, --word-regexp          Whole-word boundary matching\n"
@@ -655,6 +658,8 @@ int main(int argc, char** argv) try {
   bool session = false;
   bool session_stats = false;
   bool cache = false;
+  enum class IndexMode { Live, Git, Auto };
+  IndexMode mode = SUP_AUTO_INDEX ? IndexMode::Git : IndexMode::Live;
   bool list_files = false;
   bool micro_bench = false;
   bool check_all_algos = false;
@@ -674,7 +679,9 @@ int main(int argc, char** argv) try {
       break;
     }
     if (a.size() >= 2 && a[0] == '-' && a[1] == '-') {
-      if (a == "--session") session = true;
+      if (a == "--auto-index") mode = IndexMode::Auto;
+      else if (a == "--live") mode = IndexMode::Live;
+      else if (a == "--session") session = true;
       else if (a == "--cache") cache = true;
       else if (a == "--session-stats") session_stats = true;
       else if (a == "--batch-count") batch = true;
@@ -900,9 +907,23 @@ int main(int argc, char** argv) try {
   const bool use_v2_streaming = explain || !opts.policy_weights_path.empty() ||
                                 opts.forced_scan >= 0 || opts.forced_index >= 0 || opts.forced_threads >= 0;
 
+  const auto search_start = Clock::now();
+  splm::cli::AutoIndex managed;
+  auto select_index = [&](const std::string& root) {
+    if (mode == IndexMode::Live || opts.no_ignore || !opts.index_path.empty()) return;
+    opts.index_path = managed.acquire(root, !opts.skip_hidden, opts.threads,
+                                      mode == IndexMode::Git, explain);
+    if (!opts.index_path.empty() && opts.strip_root.empty()) opts.strip_root = root;
+    if (opts.index_path.empty() && explain) std::fprintf(stderr, "[sup] auto-index=live\n");
+  };
+
   if (batch) {
     if ((opts.index_path.empty() && pos.size() < 2) || opts.files_only || stats_only) {
       throw std::invalid_argument("--batch-count requires a path or index and one or more patterns");
+    }
+    if (opts.index_path.empty()) {
+      select_index(pos.front());
+      if (!opts.index_path.empty()) pos.erase(pos.begin());
     }
     const bool is_idx = !opts.index_path.empty();
     const size_t pat_start = is_idx ? 0u : 1u;
@@ -999,6 +1020,7 @@ int main(int argc, char** argv) try {
       }
     }
     paths = fast::deduplicate_paths(paths);
+    if (paths.size() == 1) select_index(paths.front());
   }
 
   if (json_mode) {
@@ -1017,7 +1039,7 @@ int main(int argc, char** argv) try {
           : opts.max_matches;
     }
 
-    const auto t0 = Clock::now();
+    const auto t0 = search_start;
     if (!opts.index_path.empty() || use_v2_streaming) {
       v2::GrepV2Stats total{};
       std::vector<v2::GrepMatch> matches;
@@ -1077,7 +1099,7 @@ int main(int argc, char** argv) try {
   }
 
   const bool stream_output = (!opts.count_only && !stats_only);
-  const auto t0 = Clock::now();
+  const auto t0 = search_start;
 
   if (!opts.index_path.empty() || use_v2_streaming) {
     v2::GrepV2Stats st{};
@@ -1112,9 +1134,9 @@ int main(int argc, char** argv) try {
               ? 0 : (remaining_matches - cur.lines_matched);
         }
       }
-      st.elapsed_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
     }
 
+    st.elapsed_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
     if (explain) {
       std::fprintf(stderr,
                    "[sup] scan=%s index=%s threads=%s plan=%.4fms index=%.3fms search=%.3fms total=%.3fms\n",

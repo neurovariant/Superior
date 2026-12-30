@@ -18,7 +18,7 @@ Prebuilt zero-dependency binaries (`sup` and `sup-mcp`) ship for Linux (`x86_64`
   ```
 - Homebrew (installs `sup`, `sup-mcp`, and `supd`):
   ```sh
-  brew tap neurovariant/sup && brew install sup
+  brew install neurovariant/sup/sup
   ```
 - Build CLI and MCP server from source with zero third-party dependencies:
   ```sh
@@ -32,6 +32,8 @@ Verify the install:
 sup --version
 sup mcp --version
 ```
+
+Homebrew builds with `sup-setup` automatically index single-directory Git searches. Use `sup --explain Pattern .` to inspect cache use. To start an agent with compatible `rg` commands routed through Superior, run `sup-setup -- codex` (or replace `codex` with the desired agent). The user can opt in to persistent zsh routing with `sup-setup --zsh`. Avoid adding a blanket `alias rg=sup`, which breaks stdin and ripgrep-specific output formats.
 
 ## 2. Register `sup mcp` in your harness
 

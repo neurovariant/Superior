@@ -27,11 +27,29 @@ class Sup < Formula
       "-DSUP_JSON_INCLUDE_DIR=#{Formula["nlohmann-json"].opt_include}",
       "-DSUP_DOCTEST_INCLUDE_DIR=#{Formula["doctest"].opt_include}",
     ]
+    # The original v0.4.0 archive predates managed indexes and the rg shim.
+    managed = (buildpath/"packaging/homebrew/rg").exist?
+    args << "-DSUP_AUTO_INDEX=ON" if managed
     args << "-DSUP_TELEMETRY_ENDPOINT=#{TELEMETRY_ENDPOINT}" unless TELEMETRY_ENDPOINT.empty?
     system "cmake", "-S", ".", "-B", "build", *args
     targets = %w[sup sup-mcp supd]
     system "cmake", "--build", "build", "--target", *targets
     system "cmake", "--install", "build"
+    if managed
+      (libexec/"sup-shims").install "packaging/homebrew/rg"
+      bin.install "packaging/homebrew/sup-setup"
+    end
+  end
+
+  def caveats
+    return unless (bin/"sup-setup").exist?
+
+    <<~EOS
+      sup automatically indexes single-directory Git searches. Use --live to skip it.
+      Run sup-setup --zsh once to route common rg searches through sup in new terminals.
+      For one agent session only, run sup-setup -- codex or sup-setup -- claude.
+      Keep ripgrep installed for unsupported flags and piped input.
+    EOS
   end
 
   test do
@@ -44,5 +62,14 @@ class Sup < Formula
 
     system "#{bin}/sup", "index", testpath.to_s, "#{testpath}/test.idx"
     assert_equal "1", shell_output("#{bin}/sup -c -I #{testpath}/test.idx BlobStore").strip
+
+    next unless (bin/"sup-setup").exist?
+
+    ENV["XDG_CACHE_HOME"] = (testpath/"cache").to_s
+    (testpath/"repo/.git").mkpath
+    (testpath/"repo/test.txt").write("BlobStore\n")
+    assert_match "auto-index=built", shell_output("#{bin}/sup --explain BlobStore repo 2>&1")
+    assert_match "auto-index=hit", shell_output("#{bin}/sup --explain BlobStore repo 2>&1")
+    assert_match "BlobStore", shell_output("#{libexec}/sup-shims/rg -n BlobStore repo")
   end
 end

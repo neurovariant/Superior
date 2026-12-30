@@ -1,0 +1,30 @@
+#!/bin/bash
+set -eu
+# Always persist the stable Homebrew opt path, never the versioned Cellar path.
+shim="$(brew --prefix neurovariant/sup/sup)/libexec/sup-shims"
+[[ -x "$shim/rg" ]] || { echo "Missing Superior rg shim at $shim" >&2; exit 1; }
+case "${1:-}" in
+  --zsh)
+    rc="${ZDOTDIR:-$HOME}/.zshrc"
+    marker='# Superior rg shim'
+    if [[ -f "$rc" ]]; then
+      while IFS= read -r line || [[ -n "$line" ]]; do
+        if [[ "$line" == *"$marker" ]]; then
+          echo "Already configured in $rc"
+          exit 0
+        fi
+      done < "$rc"
+    fi
+    printf '\n[[ -x %q/rg ]] && export PATH=%q:"$PATH"  %s\n' "$shim" "$shim" "$marker" >> "$rc"
+    echo "Open a new terminal. To undo, remove the '$marker' line from $rc."
+    ;;
+  --)
+    shift
+    (( $# )) || { echo "Expected a command after --" >&2; exit 2; }
+    export PATH="$shim:$PATH"
+    exec "$@" ;;
+  *)
+    echo "sup-setup --zsh         Enable Superior for rg in new zsh terminals"
+    echo "sup-setup -- COMMAND    Enable it just for COMMAND and its children"
+    ;;
+esac

@@ -49,11 +49,14 @@ struct LineQueryPlan {
   bool active() const noexcept { return !accel_indices.empty(); }
 };
 
+// The managed CLI cache must check the exact same ignore-aware file set as the builder.
+std::vector<std::string> index_inputs(const std::string& root_dir, const GrepOptions& opts);
+
 // Build an SPLMIDX2 index (compact, raw snapshot, LZ4 snapshot, or line-accelerated snapshot)
 // and atomically publish it to `index_path` via a private temporary file and rename.
 IndexStats build_index_v2(const std::string& root_dir,
                           const std::string& index_path,
-                          const GrepOptions& opts);
+                          const GrepOptions& opts, bool require_complete = false);
 
 // Thread-safe immutable reader supporting both legacy V1 (SPLMIDX1 / SPLMSNP1)
 // and V2 (SPLMIDX2) indexes with strict corruption validation.
